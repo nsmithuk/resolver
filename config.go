@@ -73,8 +73,12 @@ func SetLogger(l log.Logger) {
 type Config struct {
 	rootZoneFile   string
 	rootAnchorFile string
-	protocols      []string // enabled clients in canonical order (doq, dot, udp, tcp); see WithClients
-	udpsize        uint16   // we call this udpsize but it is actually the msg size
+	// clients, set by WithClients
+	protocols     []string // enabled clients in canonical order (doq, dot, udp, tcp)
+	encrypted     []string // enabled encrypted clients (doq, dot)
+	plain         []string // enabled plain clients (udp, tcp)
+	opportunistic bool     // both encrypted and plain clients are enabled: RFC 9539
+	udpsize       uint16   // we call this udpsize but it is actually the msg size
 	// timeout for connections, we need them individually because of fallbacks
 	udpTimeout time.Duration
 	tcpTimeout time.Duration
@@ -116,6 +120,7 @@ var DefaultConfig = Config{
 	rootZoneFile:       DefaultRootzone,
 	rootAnchorFile:     DefaultRootanchors,
 	protocols:          []string{"udp", "tcp"},
+	plain:              []string{"udp", "tcp"},
 	udpsize:            DefaultUDPSize,
 	udpTimeout:         DefaultTimeoutUDP,
 	tcpTimeout:         DefaultTimeoutTCP,
@@ -225,25 +230,24 @@ func WithClients(clients ...string) Option {
 				panic("Only the following clients are supported: udp, tcp, dot, and doq")
 			}
 		}
-		c.protocols = slices.DeleteFunc(slices.Clone(supportedProtocols), func(p string) bool {
-			return !slices.Contains(clients, p)
-		})
+		c.protocols, c.encrypted, c.plain = nil, nil, nil
+		for _, p := range supportedProtocols {
+			if !slices.Contains(clients, p) {
+				continue
+			}
+			c.protocols = append(c.protocols, p)
+			if p == "doq" || p == "dot" {
+				c.encrypted = append(c.encrypted, p)
+			} else {
+				c.plain = append(c.plain, p)
+			}
+		}
+		c.opportunistic = len(c.encrypted) > 0 && len(c.plain) > 0
 	}
-}
-
-// opportunistic reports whether both encrypted and plain clients are enabled (RFC 9539 mode).
-func (c *Config) opportunistic() bool {
-	return slices.ContainsFunc(c.protocols, isEncrypted) &&
-		slices.ContainsFunc(c.protocols, func(p string) bool { return !isEncrypted(p) })
 }
 
 // supportedProtocols in the order in which they are tried.
 var supportedProtocols = []string{"doq", "dot", "udp", "tcp"}
-
-// isEncrypted reports whether protocol is an encrypted transport.
-func isEncrypted(protocol string) bool {
-	return protocol == "doq" || protocol == "dot"
-}
 
 // WithTLSVerification indicates if TLS verification is enabled.
 // In case of clients that don't use TLS, this option is ignored.

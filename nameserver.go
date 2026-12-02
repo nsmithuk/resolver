@@ -148,7 +148,7 @@ func (n *nameserver) defaultDnsClientFactory(protocol string) dnsClient {
 	defer n.clientsLock.Unlock()
 
 	// RFC 9539 (opportunistic): accept any certificate and send no SNI (Sections 4.6.3.3 and 4.6.3.4).
-	opportunistic := n.config.opportunistic()
+	opportunistic := n.config.opportunistic
 	serverName := dns.Fqdn(n.hostname)
 	if opportunistic {
 		serverName = ""
@@ -238,17 +238,10 @@ func (nameserver *nameserver) exchange(ctx context.Context, m *dns.Msg) *Respons
 		return newResponseError(fmt.Errorf("%w in zone [%s]", ErrNilMessageSentToExchange, zoneName))
 	}
 
-	if !nameserver.config.opportunistic() {
+	if !nameserver.config.opportunistic {
 		return nameserver.exchangeSequential(ctx, m, nameserver.config.protocols)
 	}
-	var encrypted, plain []string
-	for _, protocol := range nameserver.config.protocols {
-		if isEncrypted(protocol) {
-			encrypted = append(encrypted, protocol)
-		} else {
-			plain = append(plain, protocol)
-		}
-	}
+	encrypted, plain := nameserver.config.encrypted, nameserver.config.plain
 
 	// RFC 9539 Section 4.6.1: a recently successful encrypted transport is used on its own.
 	now := time.Now()
