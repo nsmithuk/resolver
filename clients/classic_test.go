@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -146,7 +147,12 @@ func TestLookupClassic_TLS(t *testing.T) {
 					assert.True(t, rmsg.Truncated, "truncated flag should be set")
 				} else if tt.expectedError != "" {
 					assert.NotNil(t, err, "expected an error")
-					assert.ErrorContains(t, err, tt.expectedError, "lookup errors should match")
+					// hack: sometimes it returns i/o timeout, sometimes deadline exceeded
+					if tt.expectedError == "i/o timeout" {
+						assert.True(t, strings.Contains(err.Error(), "context deadline exceeded") || strings.Contains(err.Error(), "i/o timeout"))
+					} else {
+						assert.ErrorContains(t, err, tt.expectedError, "lookup errors should match")
+					}
 				} else {
 					assert.Nil(t, err, "err should be nil")
 					assert.Greater(t, ttconfig.timeout, rtt, "timeout > rtt")
