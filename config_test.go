@@ -12,101 +12,32 @@ func TestSetConfig(t *testing.T) {
 		name               string // description of this test case
 		rootzonefile       string
 		rootanchor         string
-		client             string
+		clients            []string
 		protocols          []string
+		encrypted          []string
+		plain              []string
+		opportunistic      bool
 		insecureSkipVerify bool
-		pqcMode            bool
-		fallback           bool
 		expectPanic        bool
 	}{
-		{
-			name:               "Empty client, should panic",
-			rootzonefile:       "",
-			rootanchor:         "",
-			client:             "",
-			protocols:          []string{""},
-			insecureSkipVerify: false,
-			fallback:           true,
-			expectPanic:        true,
-		},
-		{
-			name:               "TCP Client",
-			rootzonefile:       "anotherrandomvalue",
-			rootanchor:         "somerandomvalue",
-			client:             "tcp",
-			protocols:          []string{"tcp"},
-			insecureSkipVerify: false,
-			fallback:           true,
-		},
-		{
-			name:               "UDP Client",
-			rootzonefile:       "another-randomvalue",
-			rootanchor:         "some-randomvalue",
-			client:             "udp",
-			protocols:          []string{"udp", "tcp"},
-			insecureSkipVerify: true,
-			fallback:           true,
-		},
-		{
-			name:               "DoQ Client",
-			rootzonefile:       "another-randomvalue",
-			rootanchor:         "some-randomvalue",
-			client:             "doq",
-			protocols:          []string{"doq", "udp", "tcp"},
-			insecureSkipVerify: true,
-			fallback:           true,
-		},
-		{
-			name:               "DoT Client",
-			rootzonefile:       "another-randomvalue",
-			rootanchor:         "some-randomvalue",
-			client:             "dot",
-			protocols:          []string{"dot", "udp", "tcp"},
-			insecureSkipVerify: true,
-			fallback:           true,
-		},
-		{
-			name:               "DoT Client with typo",
-			rootzonefile:       "another-randomvalue",
-			rootanchor:         "some-randomvalue",
-			client:             "d0t",
-			protocols:          []string{"dot", "udp", "tcp"},
-			insecureSkipVerify: true,
-			expectPanic:        true,
-			fallback:           true,
-		},
-		{
-			name:               "DoT Client with upper case",
-			rootzonefile:       "another-randomvalue",
-			rootanchor:         "some-randomvalue",
-			client:             "Dot",
-			protocols:          []string{"dot", "udp", "tcp"},
-			insecureSkipVerify: true,
-			expectPanic:        true,
-			fallback:           true,
-		},
-		{
-			name:               "DoT Client with no fallback",
-			rootzonefile:       "another-randomvalue12",
-			rootanchor:         "some-randomvalue2",
-			client:             "dot",
-			protocols:          []string{"dot"},
-			insecureSkipVerify: true,
-			fallback:           false,
-		},
-		{
-			name:               "DoQ Client with no fallback",
-			rootzonefile:       "another-randomvalue12",
-			rootanchor:         "some-randomvalue2",
-			client:             "doq",
-			protocols:          []string{"doq"},
-			insecureSkipVerify: true,
-			fallback:           false,
-		},
+		{name: "No clients, should panic", clients: nil, expectPanic: true},
+		{name: "Empty client, should panic", clients: []string{""}, expectPanic: true},
+		{name: "Client with typo, should panic", clients: []string{"d0t", "udp"}, expectPanic: true},
+		{name: "Client with upper case, should panic", clients: []string{"Dot"}, expectPanic: true},
+		{name: "TCP Client", rootzonefile: "anotherrandomvalue", rootanchor: "somerandomvalue", clients: []string{"tcp"}, protocols: []string{"tcp"}, plain: []string{"tcp"}},
+		{name: "UDP Client", rootzonefile: "another-randomvalue", rootanchor: "some-randomvalue", clients: []string{"udp"}, protocols: []string{"udp"}, plain: []string{"udp"}, insecureSkipVerify: true},
+		{name: "UDP and TCP Clients", clients: []string{"tcp", "udp"}, protocols: []string{"udp", "tcp"}, plain: []string{"udp", "tcp"}},
+		{name: "DoQ Client only", clients: []string{"doq"}, protocols: []string{"doq"}, encrypted: []string{"doq"}, insecureSkipVerify: true},
+		{name: "DoT Client only", clients: []string{"dot"}, protocols: []string{"dot"}, encrypted: []string{"dot"}},
+		{name: "DoQ with plain DNS (RFC 9539)", clients: []string{"udp", "tcp", "doq"}, protocols: []string{"doq", "udp", "tcp"}, encrypted: []string{"doq"}, plain: []string{"udp", "tcp"}, opportunistic: true},
+		{name: "All clients, any order, duplicates", clients: []string{"tcp", "dot", "udp", "doq", "udp"}, protocols: []string{"doq", "dot", "udp", "tcp"}, encrypted: []string{"doq", "dot"}, plain: []string{"udp", "tcp"}, opportunistic: true},
 	}
 	// test default config
 	res := NewResolver(ConfigBuilder())
 	assert.Equal(t, []string{"udp", "tcp"}, res.config.protocols)
+	assert.Equal(t, []string{"udp", "tcp"}, res.config.plain)
+	assert.Empty(t, res.config.encrypted)
+	assert.False(t, res.config.opportunistic)
 	assert.Equal(t, DefaultRootanchors, res.config.rootAnchorFile)
 	assert.Equal(t, DefaultRootzone, res.config.rootZoneFile)
 	assert.Equal(t, DefaultUDPSize, res.config.udpsize)
@@ -126,11 +57,14 @@ func TestSetConfig(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.expectPanic {
 				assert.Panics(t, func() {
-					ConfigBuilder(WithClient(tt.client, tt.fallback), WithCustomRoot(tt.rootzonefile, tt.rootanchor), WithTLSVerification(!tt.insecureSkipVerify))
+					ConfigBuilder(WithClients(tt.clients...), WithCustomRoot(tt.rootzonefile, tt.rootanchor), WithTLSVerification(!tt.insecureSkipVerify))
 				})
 			} else {
-				config := ConfigBuilder(WithClient(tt.client, tt.fallback), WithCustomRoot(tt.rootzonefile, tt.rootanchor), WithTLSVerification(!tt.insecureSkipVerify))
+				config := ConfigBuilder(WithClients(tt.clients...), WithCustomRoot(tt.rootzonefile, tt.rootanchor), WithTLSVerification(!tt.insecureSkipVerify))
 				assert.Equal(t, tt.protocols, config.protocols)
+				assert.Equal(t, tt.encrypted, config.encrypted)
+				assert.Equal(t, tt.plain, config.plain)
+				assert.Equal(t, tt.opportunistic, config.opportunistic)
 				assert.Equal(t, tt.rootanchor, config.rootAnchorFile)
 				assert.Equal(t, tt.rootzonefile, config.rootZoneFile)
 				assert.Equal(t, DefaultTimeoutUDP, config.udpTimeout)

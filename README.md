@@ -1,4 +1,4 @@
-# resolver
+# resolver-lib
 
 > [!NOTE]
 > Forked from [this](https://github.com/nsmithuk/resolver) repository. The goal is to

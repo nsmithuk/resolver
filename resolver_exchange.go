@@ -66,8 +66,10 @@ func (resolver *Resolver) exchange(ctx context.Context, qmsg *dns.Msg) *Response
 	// We setup the DNSSEC Authenticator
 
 	// If the DO flag is set, we create a DNSSEC Authenticator.
+	// With CD (Checking Disabled) set, the client does its own validation (RFC 4035 §3.2.2),
+	// so we skip it: no AD bit and no SERVFAIL for bogus data.
 	var auth *authenticator
-	if isSetDO(qmsg) {
+	if isSetDO(qmsg) && !qmsg.CheckingDisabled {
 		auth = newAuthenticator(ctx, qmsg.Question[0], resolver.config)
 		defer auth.close()
 	}
@@ -440,20 +442,16 @@ func (resolver *Resolver) finaliseResponse(ctx context.Context, auth *authentica
 		response.Msg.Extra = dns.Dedup(response.Msg.Extra, dedup)
 	}
 
-	if auth != nil {
+	// AD is only set if this query was validated: never pass it on from upstream or the cache.
+	response.Msg.AuthenticatedData = auth != nil && response.Auth == dnssec.Secure
 
-		if !qmsg.CheckingDisabled {
-			response.Msg.AuthenticatedData = response.Auth == dnssec.Secure
-
-			// If a response is Bogus, we return a Server Failure with all the response removed.
-			if response.Auth == dnssec.Bogus {
-				response.Msg.Rcode = dns.RcodeServerFailure
-				if resolver.config.suppressBogusResponseSections {
-					response.Msg.Answer = []dns.RR{}
-					response.Msg.Ns = []dns.RR{}
-					response.Msg.Extra = []dns.RR{}
-				}
-			}
+	// If a validated response is Bogus, we return a Server Failure with all the response removed.
+	if auth != nil && response.Auth == dnssec.Bogus {
+		response.Msg.Rcode = dns.RcodeServerFailure
+		if resolver.config.suppressBogusResponseSections {
+			response.Msg.Answer = []dns.RR{}
+			response.Msg.Ns = []dns.RR{}
+			response.Msg.Extra = []dns.RR{}
 		}
 	}
 

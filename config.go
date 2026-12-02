@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"crypto/tls"
+	"slices"
 	"strconv"
 	"time"
 
@@ -31,7 +32,7 @@ const (
 	DefaultTimeoutDOT        = 1500 * time.Millisecond
 	DefaultDNSPort           = "53"
 	DefaultDoQPort           = "853"
-	DefaultDoTPort           = "8853"
+	DefaultDoTPort           = "853"
 
 	DefaultRootzone    = "named.root"
 	DefaultRootanchors = "root-anchors.xml"
@@ -72,8 +73,12 @@ func SetLogger(l log.Logger) {
 type Config struct {
 	rootZoneFile   string
 	rootAnchorFile string
-	protocols      []string // specifies the clients in order (example: [doq, udp, tcp])
-	udpsize        uint16   // we call this udpsize but it is actually the msg size
+	// clients, set by WithClients
+	protocols     []string // enabled clients in canonical order (doq, dot, udp, tcp)
+	encrypted     []string // enabled encrypted clients (doq, dot)
+	plain         []string // enabled plain clients (udp, tcp)
+	opportunistic bool     // both encrypted and plain clients are enabled: RFC 9539
+	udpsize       uint16   // we call this udpsize but it is actually the msg size
 	// timeout for connections, we need them individually because of fallbacks
 	udpTimeout time.Duration
 	tcpTimeout time.Duration
@@ -115,6 +120,7 @@ var DefaultConfig = Config{
 	rootZoneFile:       DefaultRootzone,
 	rootAnchorFile:     DefaultRootanchors,
 	protocols:          []string{"udp", "tcp"},
+	plain:              []string{"udp", "tcp"},
 	udpsize:            DefaultUDPSize,
 	udpTimeout:         DefaultTimeoutUDP,
 	tcpTimeout:         DefaultTimeoutTCP,
@@ -209,38 +215,39 @@ func WithCustomRoot(filename string, anchorfilename string) Option {
 	}
 }
 
-// WithClients specifies which client to use.
-// Supported: doq, doh, dot, udp, and tcp.
-// Fallback can be enabled.
-func WithClient(client string, fallback bool) Option {
+// WithClients sets the transports used to query authoritative servers.
+// Supported: udp, tcp, dot and doq. The order does not matter:
+//   - plain only (udp/tcp): udp first, tcp on error or truncation;
+//   - encrypted only (doq/dot): doq first, then dot, no fallback to plain DNS;
+//   - encrypted and plain: opportunistic encryption as described in RFC 9539.
+func WithClients(clients ...string) Option {
 	return func(c *Config) {
-		// check if clients are allowed
-		switch client {
-		case "udp":
-			if fallback {
-				c.protocols = []string{"udp", "tcp"}
-			} else {
-				c.protocols = []string{"udp"}
-			}
-		case "tcp":
-			c.protocols = []string{"tcp"}
-		case "dot":
-			if fallback {
-				c.protocols = []string{"dot", "udp", "tcp"}
-			} else {
-				c.protocols = []string{"dot"}
-			}
-		case "doq":
-			if fallback {
-				c.protocols = []string{"doq", "udp", "tcp"}
-			} else {
-				c.protocols = []string{"doq"}
-			}
-		default:
-			panic("Only the following clients are supported: udp, tcp, dot, and doq")
+		if len(clients) == 0 {
+			panic("at least one client must be specified")
 		}
+		for _, client := range clients {
+			if !slices.Contains(supportedProtocols, client) {
+				panic("Only the following clients are supported: udp, tcp, dot, and doq")
+			}
+		}
+		c.protocols, c.encrypted, c.plain = nil, nil, nil
+		for _, p := range supportedProtocols {
+			if !slices.Contains(clients, p) {
+				continue
+			}
+			c.protocols = append(c.protocols, p)
+			if p == "doq" || p == "dot" {
+				c.encrypted = append(c.encrypted, p)
+			} else {
+				c.plain = append(c.plain, p)
+			}
+		}
+		c.opportunistic = len(c.encrypted) > 0 && len(c.plain) > 0
 	}
 }
+
+// supportedProtocols in the order in which they are tried.
+var supportedProtocols = []string{"doq", "dot", "udp", "tcp"}
 
 // WithTLSVerification indicates if TLS verification is enabled.
 // In case of clients that don't use TLS, this option is ignored.

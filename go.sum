@@ -13,10 +13,10 @@ github.com/hashicorp/go-multierror v1.1.1 h1:H5DkEtf6CXdFp0N0Em5UCwQpXMWke8IA0+l
 github.com/hashicorp/go-multierror v1.1.1/go.mod h1:iw975J/qwKPdAO1clOe2L8331t/9/fmwbPZ6JB6eMoM=
 github.com/mattn/go-pointer v0.0.1 h1:n+XhsuGeVO6MEAp7xyEukFINEa+Quek5psIR/ylA6o0=
 github.com/mattn/go-pointer v0.0.1/go.mod h1:2zXcozF6qYGgmsG+SeTZz3oAbFLdD3OWqnUbNvJZAlc=
-github.com/mr-torgue/dns v1.2.1 h1:MpnLo/zCZexb13+PLsWjfJXuo/3O2QyKr9TnK51tuzY=
-github.com/mr-torgue/dns v1.2.1/go.mod h1:9SDlvDm7ToXT0cnAIoBxCr4+j+FM95pgUC/EYEeZkn4=
-github.com/mr-torgue/go-openssl v1.1.0 h1:Zbdl/U3SWJIyJcp8vjkNoe785X63u/3ECyoB+WYD6rw=
-github.com/mr-torgue/go-openssl v1.1.0/go.mod h1:mfrnlWgMmxZff4j3fIC3Ggs0IpbaPTqiZVSzb05QKCc=
+github.com/mr-torgue/dns v1.2.2 h1:IoB64GBXQUaGeXP8NuZxpQ0K9P0SlMiy/YK6q10wJ9Y=
+github.com/mr-torgue/dns v1.2.2/go.mod h1:U/pi5SDKhlTVCDlHTWGeVllGtGzjyVH6G+LDZXK6ZAg=
+github.com/mr-torgue/go-openssl v1.1.1 h1:XymGgRewiNlzvlAM5o9Evug3d0N6epHAHO5Jq5UpaHY=
+github.com/mr-torgue/go-openssl v1.1.1/go.mod h1:mfrnlWgMmxZff4j3fIC3Ggs0IpbaPTqiZVSzb05QKCc=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/prometheus/client_model v0.6.3 h1:O0jaTVAYNxTHYInEPFJt5I3+sN8zqBtVMPTB1qyxiEo=
