@@ -8,6 +8,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCName_FoundAuthoritativeSuccess(t *testing.T) {
@@ -59,6 +60,31 @@ func TestCName_FoundAuthoritativeSuccess(t *testing.T) {
 	assert.Contains(t, rmsg.Extra, a3)
 	assert.Equal(t, dns.RcodeSuccess, rmsg.Rcode)
 	assert.True(t, rmsg.Authoritative)
+}
+
+func TestCName_PropagatesCD(t *testing.T) {
+	qmsg := &dns.Msg{}
+	qmsg.SetQuestion("www.example.com.", dns.TypeA)
+	qmsg.SetEdns0(4096, true)
+	qmsg.CheckingDisabled = true
+
+	rmsg := new(dns.Msg).SetReply(qmsg)
+	rmsg.Answer = []dns.RR{
+		&dns.CNAME{Hdr: dns.RR_Header{Name: "www.example.com.", Rrtype: dns.TypeCNAME}, Target: "other.example.net."},
+	}
+
+	var seen *dns.Msg
+	ex := &mockExchanger{
+		mockExchange: func(ctx context.Context, msg *dns.Msg) *Response {
+			seen = msg
+			return &Response{Msg: &dns.Msg{}}
+		},
+	}
+
+	require.NoError(t, cname(context.Background(), qmsg, &Response{Msg: rmsg}, ex, 1232))
+	require.NotNil(t, seen)
+	assert.True(t, seen.CheckingDisabled, "CD must be carried over to the CNAME target query")
+	assert.True(t, isSetDO(seen))
 }
 
 func TestCName_FoundUnauthoritativeSrvFail(t *testing.T) {

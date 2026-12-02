@@ -45,8 +45,8 @@ func newConcurrentTestResolver(t *testing.T, answerIP string, options ...Option)
 // (like multiple `resolver {}` blocks in one CoreDNS server) and hammers both with
 // concurrent queries. Each resolver must only ever see its own answers.
 func TestTwoResolvers_ConcurrentExchange(t *testing.T) {
-	r1 := newConcurrentTestResolver(t, "192.0.2.1", WithClient("udp", true), WithCache(64), WithLazyEnrichment(true))
-	r2 := newConcurrentTestResolver(t, "192.0.2.2", WithClient("tcp", false), WithCache(128), WithLazyEnrichment(true))
+	r1 := newConcurrentTestResolver(t, "192.0.2.1", WithClients("udp", "tcp"), WithCache(64), WithLazyEnrichment(true))
+	r2 := newConcurrentTestResolver(t, "192.0.2.2", WithClients("tcp"), WithCache(128), WithLazyEnrichment(true))
 
 	const workers = 8
 	const queriesPerWorker = 25
@@ -131,7 +131,7 @@ func TestTwoResolvers_ConcurrentZoneCreation(t *testing.T) {
 		{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeNS}, Ns: "ns1.example.com."},
 	}
 
-	configs := []*Config{ConfigBuilder(), ConfigBuilder(WithClient("tcp", false))}
+	configs := []*Config{ConfigBuilder(), ConfigBuilder(WithClients("tcp"))}
 	exchangers := []exchanger{newMockExchanger(), newMockExchanger()}
 	zonesOut := make([]zone, 2)
 	errs := make([]error, 2)

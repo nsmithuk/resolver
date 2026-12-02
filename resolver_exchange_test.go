@@ -256,6 +256,30 @@ func TestResolver_Exchange_DOSet(t *testing.T) {
 	assert.NotNil(t, authSeen)
 }
 
+func TestResolver_Exchange_CDSkipsValidation(t *testing.T) {
+
+	// With CD set, the client validates itself: no authenticator is created, even with DO set.
+
+	resolver := getTestResolverWithRoot()
+
+	qmsg := &dns.Msg{}
+	qmsg.SetQuestion("www.example.com.", dns.TypeA)
+	qmsg.SetEdns0(4096, true)
+	qmsg.CheckingDisabled = true
+
+	called := false
+	var authSeen *authenticator
+	resolver.funcs.resolveLabel = func(ctx context.Context, d *domain, z zone, qmsg *dns.Msg, auth *authenticator) (zone, *Response) {
+		called = true
+		authSeen = auth
+		return nil, &Response{}
+	}
+
+	resolver.Exchange(context.Background(), qmsg)
+	assert.True(t, called)
+	assert.Nil(t, authSeen)
+}
+
 func TestResolver_Exchange_NonApexResultWithKnownHosts(t *testing.T) {
 
 	resolver, root, com, example, _ := getTestResolverWithExample()
@@ -918,6 +942,27 @@ func TestResolver_FinaliseResponse_ARecord(t *testing.T) {
 	assert.Equal(t, inputResponse, r)
 }
 
+func TestResolver_FinaliseResponse_ADOnlyWhenValidated(t *testing.T) {
+	resolver, _, _, _, _ := getTestResolverWithExample()
+	qmsg := &dns.Msg{}
+	qmsg.SetQuestion("www.example.com.", dns.TypeA)
+	qmsg.SetEdns0(4096, true)
+	qmsg.CheckingDisabled = true
+	ctx := context.WithValue(context.Background(), ctxStartTime, time.Now())
+
+	// Not validated (e.g. CD set), but AD came in from upstream or a Secure cache entry.
+	rmsg := new(dns.Msg).SetReply(qmsg)
+	rmsg.AuthenticatedData = true
+	rmsg.Answer = []dns.RR{
+		&dns.A{Hdr: dns.RR_Header{Name: "www.example.com.", Rrtype: dns.TypeA}, A: net.IPv4(192, 0, 2, 1)},
+	}
+
+	r := resolver.finaliseResponse(ctx, nil, qmsg, &Response{Msg: rmsg, Auth: dnssec.Bogus})
+	assert.False(t, r.Msg.AuthenticatedData, "AD must not be set on unvalidated responses")
+	assert.Equal(t, dns.RcodeSuccess, r.Msg.Rcode, "unvalidated responses are never turned into SERVFAIL")
+	assert.Len(t, r.Msg.Answer, 1)
+}
+
 func TestResolver_FinaliseResponse_CNameQuestion(t *testing.T) {
 
 	// When the QType is CNAME, the CNAME in the answer should not be resolved.
@@ -1072,7 +1117,7 @@ func TestResolver_Exchange_Fallback(t *testing.T) {
 	qmsg := &dns.Msg{}
 	qmsg.SetQuestion("cisco.com.", dns.TypeTXT)
 
-	resolver := NewResolver(ConfigBuilder(WithClient("udp", false), WithTimeouts(10*time.Second, 10*time.Second, 10*time.Second, 10*time.Second)))
+	resolver := NewResolver(ConfigBuilder(WithClients("udp"), WithTimeouts(10*time.Second, 10*time.Second, 10*time.Second, 10*time.Second)))
 
 	response := resolver.Exchange(context.Background(), qmsg)
 	require.NotNil(t, response)
@@ -1085,7 +1130,7 @@ func TestResolver_Cache(t *testing.T) {
 	qmsg := &dns.Msg{}
 	qmsg.SetQuestion("example.com.", dns.TypeA)
 
-	resolver := NewResolver(ConfigBuilder(WithClient("udp", false), WithTimeouts(10*time.Second, 10*time.Second, 10*time.Second, 10*time.Second), WithCache(1000)))
+	resolver := NewResolver(ConfigBuilder(WithClients("udp"), WithTimeouts(10*time.Second, 10*time.Second, 10*time.Second, 10*time.Second), WithCache(1000)))
 	require.NotNil(t, resolver.config.cache)
 
 	response := resolver.Exchange(context.Background(), qmsg)
@@ -1133,7 +1178,7 @@ func TestResolver_Exchange_Real(t *testing.T) {
 	qmsg.Question[0].Name = "SiDn.nL."
 	qmsg.SetEdns0(1232, true)
 
-	resolver := NewResolver(ConfigBuilder(WithClient("udp", false), WithTimeouts(10*time.Second, 10*time.Second, 10*time.Second, 10*time.Second)))
+	resolver := NewResolver(ConfigBuilder(WithClients("udp"), WithTimeouts(10*time.Second, 10*time.Second, 10*time.Second, 10*time.Second)))
 
 	response := resolver.Exchange(context.Background(), qmsg)
 	require.NotNil(t, response)
@@ -1199,7 +1244,7 @@ func BenchmarkResolver_Exchange_UDP_3(b *testing.B) {
 // BenchmarkResolver_Exchange_TCP_1 benchmarks github.com.
 // It does not use cache, DNSSEC is enabled, but github.com does not support.
 func BenchmarkResolver_Exchange_TCP_1(b *testing.B) {
-	resolver := NewResolver(ConfigBuilder(WithClient("tcp", false)))
+	resolver := NewResolver(ConfigBuilder(WithClients("tcp")))
 	msg := new(dns.Msg)
 	msg.SetQuestion(dns.Fqdn("github.com"), dns.TypeA)
 	msg.SetEdns0(1232, false)
@@ -1217,7 +1262,7 @@ func TestResolver_Cache_Validation(t *testing.T) {
 	qmsg.SetQuestion("sidn.nl.", dns.TypeA)
 	qmsg.SetEdns0(1232, true)
 
-	resolver := NewResolver(ConfigBuilder(WithClient("udp", false), WithTimeouts(10*time.Second, 10*time.Second, 10*time.Second, 10*time.Second), WithCache(1000)))
+	resolver := NewResolver(ConfigBuilder(WithClients("udp"), WithTimeouts(10*time.Second, 10*time.Second, 10*time.Second, 10*time.Second), WithCache(1000)))
 	require.NotNil(t, resolver.config.cache)
 
 	response := resolver.Exchange(context.Background(), qmsg)
@@ -1275,7 +1320,7 @@ func TestResolver_Exchange_DNSTestDev(t *testing.T) {
 		{"downgrade.mldsa44.dnstest.dev", "downgrade.mldsa44.dnstest.dev", dns.RcodeSuccess, dnssec.Secure, true, "", "RRSIG\tA 18", "188.114.96.0"},
 	}
 
-	resolver := NewResolver(ConfigBuilder(WithClient("udp", true), WithTimeouts(10*time.Second, 10*time.Second, 10*time.Second, 10*time.Second), WithLazyEnrichment(true)))
+	resolver := NewResolver(ConfigBuilder(WithClients("udp", "tcp"), WithTimeouts(10*time.Second, 10*time.Second, 10*time.Second, 10*time.Second), WithLazyEnrichment(true)))
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

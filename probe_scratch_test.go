@@ -9,7 +9,7 @@ func TestProbeScratch(t *testing.T) {
 		"expired.mldsa44.dnstest.dev", "invalid-dnskey.mldsa44.dnstest.dev", "expired-dnskey.mldsa44.dnstest.dev",
 		"dual-valid.mldsa44.dnstest.dev", "upgrade.mldsa44.dnstest.dev", "downgrade.mldsa44.dnstest.dev",
 	}
-	r := NewResolver(ConfigBuilder(WithClient("udp", true), WithTimeouts(8*time.Second, 8*time.Second, 8*time.Second, 8*time.Second)))
+	r := NewResolver(ConfigBuilder(WithClients("udp", "tcp"), WithTimeouts(8*time.Second, 8*time.Second, 8*time.Second, 8*time.Second)))
 	for _, d := range domains {
 		msg := new(dns.Msg)
 		msg.SetQuestion(dns.Fqdn(d), dns.TypeA)
