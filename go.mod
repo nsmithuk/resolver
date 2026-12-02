@@ -31,4 +31,4 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 
-replace github.com/miekg/dns => github.com/mr-torgue/dns v1.2.1
+replace github.com/miekg/dns => github.com/mr-torgue/dns v1.2.2
