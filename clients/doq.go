@@ -95,7 +95,7 @@ func (c *DOQClient) ExchangeContext(ctx context.Context, msg *dns.Msg, addr stri
 			return nil, 0, err
 		}
 	case <-readCtx.Done():
-		return nil, 0, fmt.Errorf("timeout reading response")
+		return nil, 0, fmt.Errorf("timeout reading response: %w", readCtx.Err())
 	}
 
 	rtt = time.Since(t)

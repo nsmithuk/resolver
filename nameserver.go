@@ -3,7 +3,9 @@ package resolver
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -42,57 +44,92 @@ type nameserver struct {
 	config *Config // make sure that this config points to the same as resolver
 }
 
-// RFC 9539 recommended defaults.
+// RFC 9539 recommended defaults (Section 4.3). The per-transport timeout is
+// the configured client timeout (WithTimeouts).
 const (
-	// encDamping is how long we wait before retrying an encrypted transport that failed.
-	encDamping = 24 * time.Hour
 	// encPersistence is how long a successful encrypted transport is remembered.
 	encPersistence = 72 * time.Hour
+	// encDamping is how long an unsuccessful encrypted transport is remembered.
+	encDamping = 24 * time.Hour
 )
 
-// encState is the RFC 9539 per-server state for one encrypted transport.
+// encStatus is the status of the last completed encrypted connection (E-status).
+type encStatus uint8
+
+const (
+	encUnknown encStatus = iota // null
+	encSuccess
+	encFail
+	encTimeout
+)
+
+// encState is the RFC 9539 state for one encrypted transport to one server IP (Section 4.5).
+// There are no long-lived sessions (every query opens a connection), so session is
+// reduced to pending, and queries, last-activity and resumptions are not kept
+// (TLS resumption is handled by the shared session cache).
 type encState struct {
 	mu           sync.Mutex
-	pending      bool      // a probe is in flight
-	failedAt     time.Time // last failure (zero if the last attempt succeeded)
-	lastResponse time.Time // last successful response
+	pending      bool      // E-session: a connection attempt is in flight
+	initiated    time.Time // E-initiated
+	completed    time.Time // E-completed
+	status       encStatus // E-status
+	lastResponse time.Time // E-last-response
 }
 
-// usable reports whether the transport is known to work and can be used directly.
+// usable reports whether queries should be sent only over this transport, and not
+// over Do53 (Section 4.6.1).
 func (s *encState) usable(now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.usableLocked(now)
+	return s.status == encSuccess && now.Sub(s.lastResponse) < encPersistence
 }
 
-func (s *encState) usableLocked(now time.Time) bool {
-	return s.failedAt.IsZero() && !s.lastResponse.IsZero() && now.Sub(s.lastResponse) < encPersistence
-}
-
-// startProbe reports whether a probe may be started, and marks it as pending if so.
-// No probe is started if one is in flight, the transport is usable, or it failed
-// less than encDamping ago.
-func (s *encState) startProbe(now time.Time) bool {
+// tryInitiate reports whether a new connection may be initiated (Section 4.6.3),
+// and marks it as pending if so.
+func (s *encState) tryInitiate(now time.Time, timeout time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.pending || s.usableLocked(now) || (!s.failedAt.IsZero() && now.Sub(s.failedAt) < encDamping) {
+	if s.pending && now.Sub(s.initiated) > timeout {
+		// The RFC does not set E-completed here; we do, so that damping applies.
+		s.pending, s.status, s.completed = false, encTimeout, now
+	}
+	if s.pending {
 		return false
 	}
-	s.pending = true
-	return true
+	if s.status == encSuccess ||
+		(s.status == encFail || s.status == encTimeout) && now.Sub(s.completed) > encDamping ||
+		s.status == encUnknown && s.initiated.IsZero() {
+		s.pending, s.initiated = true, now
+		return true
+	}
+	return false
 }
 
-// record stores the outcome of an exchange over the transport.
-func (s *encState) record(err error, now time.Time) {
+// complete records the outcome of an exchange over the transport (Sections 4.6.4 to 4.6.6).
+func (s *encState) complete(err error, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pending = false
-	if err != nil {
-		s.failedAt = now
-		return
+	s.pending, s.completed = false, now
+	switch {
+	case err == nil:
+		s.status, s.lastResponse = encSuccess, now
+	case isTimeout(err):
+		s.status = encTimeout
+	default:
+		s.status = encFail
 	}
-	s.failedAt = time.Time{}
-	s.lastResponse = now
+}
+
+func isTimeout(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func (n *nameserver) encTimeout(protocol string) time.Duration {
+	if protocol == "doq" {
+		return n.config.doqTimeout
+	}
+	return n.config.dotTimeout
 }
 
 func (n *nameserver) encState(protocol string) *encState {
@@ -213,24 +250,41 @@ func (nameserver *nameserver) exchange(ctx context.Context, m *dns.Msg) *Respons
 		}
 	}
 
-	// RFC 9539: use an encrypted transport that is known to work for this server.
+	// RFC 9539 Section 4.6.1: a recently successful encrypted transport is used on its own.
 	now := time.Now()
 	for _, protocol := range encrypted {
 		if nameserver.encState(protocol).usable(now) {
 			if r := nameserver.exchangeOnce(ctx, m, protocol); !r.HasError() {
 				return r
 			}
-			break // failed: it is now damped, fall through to probing and plain DNS
+			break // it failed and is now damped: fall back to Do53 (Sections 4.6.5 and 4.6.6)
 		}
 	}
 
-	// Otherwise, probe the encrypted transports in the background and answer over plain DNS.
+	// Otherwise, send the query over Do53 and every encrypted transport that may be initiated,
+	// concurrently, and use the first good response (Section 4.6). The encrypted exchanges are
+	// detached from ctx: they complete anyway, to record whether the server supports them.
+	results := make(chan *Response, len(encrypted)+1)
+	inFlight := 1
+	go func() { results <- nameserver.exchangeSequential(ctx, m, plain) }()
 	for _, protocol := range encrypted {
-		if nameserver.encState(protocol).startProbe(now) {
-			go nameserver.exchangeOnce(context.WithoutCancel(ctx), m.Copy(), protocol)
+		if nameserver.encState(protocol).tryInitiate(now, nameserver.encTimeout(protocol)) {
+			inFlight++
+			go func(q *dns.Msg) { results <- nameserver.exchangeOnce(context.WithoutCancel(ctx), q, protocol) }(m.Copy())
 		}
 	}
-	return nameserver.exchangeSequential(ctx, m, plain)
+	var r *Response
+	for ; inFlight > 0; inFlight-- {
+		select {
+		case r = <-results:
+			if !r.HasError() && !r.truncated() {
+				return r
+			}
+		case <-ctx.Done():
+			return newResponseError(ctx.Err())
+		}
+	}
+	return r // all failed: the last error (or truncated response) is the best we've got
 }
 
 // exchangeSequential tries the protocols in order, until one returns a non-truncated answer.
@@ -259,7 +313,7 @@ func (nameserver *nameserver) exchangeOnce(ctx context.Context, m *dns.Msg, prot
 		r.Err = ErrEmptyResponse
 	}
 	if s := nameserver.encState(protocol); s != nil {
-		s.record(r.Err, time.Now())
+		s.complete(r.Err, time.Now())
 	}
 
 	zoneName := "unknown"
