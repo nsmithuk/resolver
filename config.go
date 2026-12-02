@@ -231,6 +231,12 @@ func WithClients(clients ...string) Option {
 	}
 }
 
+// opportunistic reports whether both encrypted and plain clients are enabled (RFC 9539 mode).
+func (c *Config) opportunistic() bool {
+	return slices.ContainsFunc(c.protocols, isEncrypted) &&
+		slices.ContainsFunc(c.protocols, func(p string) bool { return !isEncrypted(p) })
+}
+
 // supportedProtocols in the order in which they are tried.
 var supportedProtocols = []string{"doq", "dot", "udp", "tcp"}
 

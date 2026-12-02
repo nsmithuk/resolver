@@ -2,12 +2,14 @@ package resolver
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/mr-torgue/resolver-lib/clients"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -174,4 +176,28 @@ func TestExchange_SingleTransportFamily(t *testing.T) {
 		assert.Equal(t, 1, f.count("tcp"))
 		assert.Zero(t, f.count("doq")+f.count("dot"))
 	})
+}
+
+func TestDefaultDnsClientFactory_RFC9539TLS(t *testing.T) {
+	tlsConfigs := func(config *Config) (doq, dot *tls.Config) {
+		ns := newNameserver("ns.example.", "192.0.2.1", config)
+		return ns.defaultDnsClientFactory("doq").(*clients.DOQClient).TLSConfig,
+			ns.defaultDnsClientFactory("dot").(*clients.ClassicClient).Client.TLSConfig
+	}
+
+	// Opportunistic: accept any certificate, no SNI (RFC 9539 Sections 4.6.3.3 and 4.6.3.4).
+	doq, dot := tlsConfigs(ConfigBuilder(WithClients("doq", "dot", "udp")))
+	for _, c := range []*tls.Config{doq, dot} {
+		assert.True(t, c.InsecureSkipVerify)
+		assert.Empty(t, c.ServerName)
+	}
+	assert.Equal(t, []string{"doq"}, doq.NextProtos)
+	assert.Equal(t, []string{"dot"}, dot.NextProtos)
+
+	// Encrypted only: strict, verify the server by name.
+	doq, dot = tlsConfigs(ConfigBuilder(WithClients("doq", "dot")))
+	for _, c := range []*tls.Config{doq, dot} {
+		assert.False(t, c.InsecureSkipVerify)
+		assert.Equal(t, "ns.example.", c.ServerName)
+	}
 }

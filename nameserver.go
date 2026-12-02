@@ -109,14 +109,21 @@ func (n *nameserver) encState(protocol string) *encState {
 func (n *nameserver) defaultDnsClientFactory(protocol string) dnsClient {
 	n.clientsLock.Lock()
 	defer n.clientsLock.Unlock()
+
+	// RFC 9539 (opportunistic): accept any certificate and send no SNI (Sections 4.6.3.3 and 4.6.3.4).
+	opportunistic := n.config.opportunistic()
+	serverName := dns.Fqdn(n.hostname)
+	if opportunistic {
+		serverName = ""
+	}
 	if protocol == "doq" {
 		// set up client
 		if n.quicClient == nil {
 			tlsconf := &tls.Config{
 				NextProtos:         []string{"doq"},
-				ServerName:         dns.Fqdn(n.hostname),
+				ServerName:         serverName,
 				MinVersion:         tls.VersionTLS13,
-				InsecureSkipVerify: n.config.insecureSkipVerify,
+				InsecureSkipVerify: n.config.insecureSkipVerify || opportunistic,
 				ClientSessionCache: n.config.tlsCache,
 			}
 			if n.config.pqcMode {
@@ -138,9 +145,10 @@ func (n *nameserver) defaultDnsClientFactory(protocol string) dnsClient {
 	} else if protocol == "dot" {
 		if n.tlsClient == nil {
 			tlsconf := &tls.Config{
-				ServerName:             dns.Fqdn(n.hostname),
+				NextProtos:             []string{"dot"},
+				ServerName:             serverName,
 				MinVersion:             tls.VersionTLS13,
-				InsecureSkipVerify:     n.config.insecureSkipVerify,
+				InsecureSkipVerify:     n.config.insecureSkipVerify || opportunistic,
 				ClientSessionCache:     n.config.tlsCache,
 				SessionTicketsDisabled: false,
 			}
@@ -193,6 +201,9 @@ func (nameserver *nameserver) exchange(ctx context.Context, m *dns.Msg) *Respons
 		return newResponseError(fmt.Errorf("%w in zone [%s]", ErrNilMessageSentToExchange, zoneName))
 	}
 
+	if !nameserver.config.opportunistic() {
+		return nameserver.exchangeSequential(ctx, m, nameserver.config.protocols)
+	}
 	var encrypted, plain []string
 	for _, protocol := range nameserver.config.protocols {
 		if isEncrypted(protocol) {
@@ -200,9 +211,6 @@ func (nameserver *nameserver) exchange(ctx context.Context, m *dns.Msg) *Respons
 		} else {
 			plain = append(plain, protocol)
 		}
-	}
-	if len(encrypted) == 0 || len(plain) == 0 {
-		return nameserver.exchangeSequential(ctx, m, nameserver.config.protocols)
 	}
 
 	// RFC 9539: use an encrypted transport that is known to work for this server.
