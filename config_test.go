@@ -14,6 +14,9 @@ func TestSetConfig(t *testing.T) {
 		rootanchor         string
 		clients            []string
 		protocols          []string
+		encrypted          []string
+		plain              []string
+		opportunistic      bool
 		insecureSkipVerify bool
 		expectPanic        bool
 	}{
@@ -21,17 +24,20 @@ func TestSetConfig(t *testing.T) {
 		{name: "Empty client, should panic", clients: []string{""}, expectPanic: true},
 		{name: "Client with typo, should panic", clients: []string{"d0t", "udp"}, expectPanic: true},
 		{name: "Client with upper case, should panic", clients: []string{"Dot"}, expectPanic: true},
-		{name: "TCP Client", rootzonefile: "anotherrandomvalue", rootanchor: "somerandomvalue", clients: []string{"tcp"}, protocols: []string{"tcp"}},
-		{name: "UDP Client", rootzonefile: "another-randomvalue", rootanchor: "some-randomvalue", clients: []string{"udp"}, protocols: []string{"udp"}, insecureSkipVerify: true},
-		{name: "UDP and TCP Clients", clients: []string{"tcp", "udp"}, protocols: []string{"udp", "tcp"}},
-		{name: "DoQ Client only", clients: []string{"doq"}, protocols: []string{"doq"}, insecureSkipVerify: true},
-		{name: "DoT Client only", clients: []string{"dot"}, protocols: []string{"dot"}},
-		{name: "DoQ with plain DNS (RFC 9539)", clients: []string{"udp", "tcp", "doq"}, protocols: []string{"doq", "udp", "tcp"}},
-		{name: "All clients, any order, duplicates", clients: []string{"tcp", "dot", "udp", "doq", "udp"}, protocols: []string{"doq", "dot", "udp", "tcp"}},
+		{name: "TCP Client", rootzonefile: "anotherrandomvalue", rootanchor: "somerandomvalue", clients: []string{"tcp"}, protocols: []string{"tcp"}, plain: []string{"tcp"}},
+		{name: "UDP Client", rootzonefile: "another-randomvalue", rootanchor: "some-randomvalue", clients: []string{"udp"}, protocols: []string{"udp"}, plain: []string{"udp"}, insecureSkipVerify: true},
+		{name: "UDP and TCP Clients", clients: []string{"tcp", "udp"}, protocols: []string{"udp", "tcp"}, plain: []string{"udp", "tcp"}},
+		{name: "DoQ Client only", clients: []string{"doq"}, protocols: []string{"doq"}, encrypted: []string{"doq"}, insecureSkipVerify: true},
+		{name: "DoT Client only", clients: []string{"dot"}, protocols: []string{"dot"}, encrypted: []string{"dot"}},
+		{name: "DoQ with plain DNS (RFC 9539)", clients: []string{"udp", "tcp", "doq"}, protocols: []string{"doq", "udp", "tcp"}, encrypted: []string{"doq"}, plain: []string{"udp", "tcp"}, opportunistic: true},
+		{name: "All clients, any order, duplicates", clients: []string{"tcp", "dot", "udp", "doq", "udp"}, protocols: []string{"doq", "dot", "udp", "tcp"}, encrypted: []string{"doq", "dot"}, plain: []string{"udp", "tcp"}, opportunistic: true},
 	}
 	// test default config
 	res := NewResolver(ConfigBuilder())
 	assert.Equal(t, []string{"udp", "tcp"}, res.config.protocols)
+	assert.Equal(t, []string{"udp", "tcp"}, res.config.plain)
+	assert.Empty(t, res.config.encrypted)
+	assert.False(t, res.config.opportunistic)
 	assert.Equal(t, DefaultRootanchors, res.config.rootAnchorFile)
 	assert.Equal(t, DefaultRootzone, res.config.rootZoneFile)
 	assert.Equal(t, DefaultUDPSize, res.config.udpsize)
@@ -56,6 +62,9 @@ func TestSetConfig(t *testing.T) {
 			} else {
 				config := ConfigBuilder(WithClients(tt.clients...), WithCustomRoot(tt.rootzonefile, tt.rootanchor), WithTLSVerification(!tt.insecureSkipVerify))
 				assert.Equal(t, tt.protocols, config.protocols)
+				assert.Equal(t, tt.encrypted, config.encrypted)
+				assert.Equal(t, tt.plain, config.plain)
+				assert.Equal(t, tt.opportunistic, config.opportunistic)
 				assert.Equal(t, tt.rootanchor, config.rootAnchorFile)
 				assert.Equal(t, tt.rootzonefile, config.rootZoneFile)
 				assert.Equal(t, DefaultTimeoutUDP, config.udpTimeout)
