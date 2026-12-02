@@ -21,7 +21,7 @@ type DOQClient struct {
 	Timeout   time.Duration
 }
 
-// we need this for blacklisting
+// ErrNoDoQ is returned when no QUIC session could be established.
 var ErrNoDoQ = errors.New("unable to establish a QUIC session: server may not offer DoQ")
 
 // ExchangeContext sends msg to the address specified in addr (without port number).
@@ -40,10 +40,12 @@ func (c *DOQClient) ExchangeContext(ctx context.Context, msg *dns.Msg, addr stri
 	}
 	defer session.CloseWithError(quic.ApplicationErrorCode(quic.NoError), "")
 	// ref: https://www.rfc-editor.org/rfc/rfc9250.html#name-dns-message-ids
-	msg.Id = 0
+	// Work on a copy: the caller's message may be in use elsewhere.
+	query := msg.Copy()
+	query.Id = 0
 
 	// get the DNS Message in wire format.
-	b, err := msg.Pack()
+	b, err := query.Pack()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -111,6 +113,7 @@ func (c *DOQClient) ExchangeContext(ctx context.Context, msg *dns.Msg, addr stri
 	if err = rsp.Unpack(buf[2:]); err != nil {
 		return nil, rtt, err
 	}
+	rsp.Id = msg.Id // match the caller's query, like the other clients
 
 	return rsp, rtt, nil
 }

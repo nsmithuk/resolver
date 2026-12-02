@@ -3,11 +3,8 @@ package resolver
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
-	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -27,8 +24,9 @@ type nameserver struct {
 
 	dnsClientFactory dnsClientFactory
 	// store for reuse
-	quicClient *clients.DOQClient
-	tlsClient  *clients.ClassicClient
+	clientsLock sync.Mutex
+	quicClient  *clients.DOQClient
+	tlsClient   *clients.ClassicClient
 
 	metricsLock         sync.Mutex
 	numberOfRequests    uint32
@@ -37,70 +35,80 @@ type nameserver struct {
 	numberOfTcpRequests uint32
 	protocolRatio       float32
 
-	// negative cache: set when a DoQ/DoT setup against this address fails.
-	// the blacklisting expires after protoBlacklistInterval, so a nameserver
-	// that starts (or stops) offering the protocol is eventually retried.
-	doqFailedUntil atomic.Int64 // unix nanoseconds until which DoQ is skipped
-	dotFailedUntil atomic.Int64 // unix nanoseconds until which DoT is skipped
+	// RFC 9539 state for the encrypted transports of this server.
+	doq encState
+	dot encState
 
 	config *Config // make sure that this config points to the same as resolver
 }
 
-// protoBlacklistInterval is how long a protocol blacklisted for this
-// nameserver stays blacklisted. Errors like 'no DoT on this address' are
-// sticky, but servers can change, so we retry the protocol once a day.
-const protoBlacklistInterval = 24 * time.Hour
+// RFC 9539 recommended defaults.
+const (
+	// encDamping is how long we wait before retrying an encrypted transport that failed.
+	encDamping = 24 * time.Hour
+	// encPersistence is how long a successful encrypted transport is remembered.
+	encPersistence = 72 * time.Hour
+)
 
-// protoSkipped reports whether a protocol should be skipped for this nameserver.
-// udp/tcp are never skipped (they're cheap to try).
-func (n *nameserver) protoSkipped(protocol string) bool {
-	switch protocol {
-	case "doq":
-		return time.Now().UnixNano() < n.doqFailedUntil.Load()
-	case "dot":
-		return time.Now().UnixNano() < n.dotFailedUntil.Load()
-	}
-	return false
+// encState is the RFC 9539 per-server state for one encrypted transport.
+type encState struct {
+	mu           sync.Mutex
+	pending      bool      // a probe is in flight
+	failedAt     time.Time // last failure (zero if the last attempt succeeded)
+	lastResponse time.Time // last successful response
 }
 
-func (n *nameserver) markProto(protocol string, failed bool) {
-	var failedUntil *atomic.Int64
-	switch protocol {
-	case "doq":
-		failedUntil = &n.doqFailedUntil
-	case "dot":
-		failedUntil = &n.dotFailedUntil
-	default:
+// usable reports whether the transport is known to work and can be used directly.
+func (s *encState) usable(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.usableLocked(now)
+}
+
+func (s *encState) usableLocked(now time.Time) bool {
+	return s.failedAt.IsZero() && !s.lastResponse.IsZero() && now.Sub(s.lastResponse) < encPersistence
+}
+
+// startProbe reports whether a probe may be started, and marks it as pending if so.
+// No probe is started if one is in flight, the transport is usable, or it failed
+// less than encDamping ago.
+func (s *encState) startProbe(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending || s.usableLocked(now) || (!s.failedAt.IsZero() && now.Sub(s.failedAt) < encDamping) {
+		return false
+	}
+	s.pending = true
+	return true
+}
+
+// record stores the outcome of an exchange over the transport.
+func (s *encState) record(err error, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = false
+	if err != nil {
+		s.failedAt = now
 		return
 	}
-	if failed {
-		failedUntil.Store(time.Now().Add(protoBlacklistInterval).UnixNano())
-	} else {
-		failedUntil.Store(0) // success: clear the blacklist
-	}
+	s.failedAt = time.Time{}
+	s.lastResponse = now
 }
 
-// protoSetupError reports whether an exchange error indicates that the address
-// does not offer the protocol at all, so we can blacklist it.
-func protoSetupError(protocol string, err error) bool {
+func (n *nameserver) encState(protocol string) *encState {
 	switch protocol {
 	case "doq":
-		// A DoQ error is only a setup error if the QUIC session could not be
-		// established (server does not speak DoQ/QUIC on this address).
-		// Once a session existed, the error (stream reset, read timeout)
-		// came from the server and may be transient.
-		return errors.Is(err, clients.ErrNoDoQ)
+		return &n.doq
 	case "dot":
-		// A DoT error is only a setup error if the TCP connection could not
-		// be established. Once connected, the failure may be transient.
-		var opErr *net.OpError
-		return errors.As(err, &opErr) && opErr.Op == "dial"
+		return &n.dot
 	}
-	return false
+	return nil
 }
 
 // Todo: use same tlsconfig for doq and dot to reuse code.
 func (n *nameserver) defaultDnsClientFactory(protocol string) dnsClient {
+	n.clientsLock.Lock()
+	defer n.clientsLock.Unlock()
 	if protocol == "doq" {
 		// set up client
 		if n.quicClient == nil {
@@ -177,71 +185,100 @@ func newNameserver(hostname, addr string, config *Config) *nameserver {
 }
 
 func (nameserver *nameserver) exchange(ctx context.Context, m *dns.Msg) *Response {
+	if m == nil {
+		zoneName := "unknown"
+		if z, ok := ctx.Value(ctxZoneName).(string); ok {
+			zoneName = z
+		}
+		return newResponseError(fmt.Errorf("%w in zone [%s]", ErrNilMessageSentToExchange, zoneName))
+	}
+
+	var encrypted, plain []string
+	for _, protocol := range nameserver.config.protocols {
+		if isEncrypted(protocol) {
+			encrypted = append(encrypted, protocol)
+		} else {
+			plain = append(plain, protocol)
+		}
+	}
+	if len(encrypted) == 0 || len(plain) == 0 {
+		return nameserver.exchangeSequential(ctx, m, nameserver.config.protocols)
+	}
+
+	// RFC 9539: use an encrypted transport that is known to work for this server.
+	now := time.Now()
+	for _, protocol := range encrypted {
+		if nameserver.encState(protocol).usable(now) {
+			if r := nameserver.exchangeOnce(ctx, m, protocol); !r.HasError() {
+				return r
+			}
+			break // failed: it is now damped, fall through to probing and plain DNS
+		}
+	}
+
+	// Otherwise, probe the encrypted transports in the background and answer over plain DNS.
+	for _, protocol := range encrypted {
+		if nameserver.encState(protocol).startProbe(now) {
+			go nameserver.exchangeOnce(context.WithoutCancel(ctx), m.Copy(), protocol)
+		}
+	}
+	return nameserver.exchangeSequential(ctx, m, plain)
+}
+
+// exchangeSequential tries the protocols in order, until one returns a non-truncated answer.
+func (nameserver *nameserver) exchangeSequential(ctx context.Context, m *dns.Msg, protocols []string) *Response {
+	r := &Response{}
+	for _, protocol := range protocols {
+		r = nameserver.exchangeOnce(ctx, m, protocol)
+		if !r.HasError() && !r.Msg.Truncated {
+			return r
+		}
+	}
+	// r here may have an error. It might be truncated. But it's the best we've got.
+	return r
+}
+
+// exchangeOnce sends m over a single protocol and records the outcome.
+func (nameserver *nameserver) exchangeOnce(ctx context.Context, m *dns.Msg, protocol string) *Response {
 	factory := nameserver.defaultDnsClientFactory
 	if nameserver.dnsClientFactory != nil {
 		factory = nameserver.dnsClientFactory
+	}
+
+	r := &Response{}
+	r.Msg, r.Duration, r.Err = factory(protocol).ExchangeContext(ctx, m, nameserver.addr)
+	if r.Err == nil && r.Msg == nil {
+		r.Err = ErrEmptyResponse
+	}
+	if s := nameserver.encState(protocol); s != nil {
+		s.record(r.Err, time.Now())
 	}
 
 	zoneName := "unknown"
 	if z, ok := ctx.Value(ctxZoneName).(string); ok {
 		zoneName = z
 	}
-
-	if m == nil {
-		return newResponseError(fmt.Errorf("%w in zone [%s]", ErrNilMessageSentToExchange, zoneName))
+	shortId := "unknown"
+	iteration := uint32(0)
+	if trace, _ := ctx.Value(CtxTrace).(*Trace); trace != nil {
+		shortId = trace.ShortID()
+		iteration = trace.Iteration()
 	}
+	Log.Debugf(
+		"%s-%d: %s taken querying [%s] %s in zone [%s] on %s://%s (%s)",
+		shortId,
+		iteration,
+		r.Duration,
+		m.Question[0].Name,
+		TypeToString(m.Question[0].Qtype),
+		zoneName,
+		protocol,
+		nameserver.hostname,
+		nameserver.addr,
+	)
 
-	r := Response{}
-	for _, protocol := range nameserver.config.protocols {
-		if nameserver.protoSkipped(protocol) {
-			continue // e.g. this server has no DoQ: don't pay the dial timeout again
-		}
-
-		client := factory(protocol)
-
-		r.Msg, r.Duration, r.Err = client.ExchangeContext(ctx, m, nameserver.addr)
-
-		//---
-
-		shortId := "unknown"
-		iteration := uint32(0)
-		if trace, _ := ctx.Value(CtxTrace).(*Trace); trace != nil {
-			shortId = trace.ShortID()
-			iteration = trace.Iteration()
-		}
-		// debug query
-		Log.Debugf(
-			"%s-%d: %s taken querying [%s] %s in zone [%s] on %s://%s (%s)",
-			shortId,
-			iteration,
-			r.Duration,
-			m.Question[0].Name,
-			TypeToString(m.Question[0].Qtype),
-			zoneName,
-			protocol,
-			nameserver.hostname,
-			nameserver.addr,
-		)
-
-		go nameserver.updateMetrics(protocol, r.Duration)
-
-		// If we got an error back, we'll continue to maybe try again.
-		if r.HasError() {
-			if protoSetupError(protocol, r.Err) {
-				nameserver.markProto(protocol, true) // blacklist protocol for this server
-			}
-			continue
-		}
-		nameserver.markProto(protocol, false) // success: clear the flag
-
-		// Then we can return straight away.
-		if !r.Msg.Truncated {
-			return &r
-		}
-	}
-
-	// r here may have an error. It might be truncated. But it's the best we've got.
-	return &r
+	go nameserver.updateMetrics(protocol, r.Duration)
+	return r
 }
 
 func (nameserver *nameserver) updateMetrics(protocol string, duration time.Duration) {

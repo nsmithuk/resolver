@@ -31,6 +31,7 @@ func cname(ctx context.Context, qmsg *dns.Msg, r *Response, exchanger exchanger,
 
 		cnameQMsg := new(dns.Msg)
 		cnameQMsg.SetQuestion(target, qmsg.Question[0].Qtype)
+		cnameQMsg.CheckingDisabled = qmsg.CheckingDisabled
 
 		if isSetDO(qmsg) {
 			cnameQMsg.SetEdns0(udpsize, true)
