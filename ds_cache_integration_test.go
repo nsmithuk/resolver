@@ -88,11 +88,14 @@ func (z *testZone) add(rr dns.RR) {
 	z.rrs[owner][rr.Header().Rrtype] = append(z.rrs[owner][rr.Header().Rrtype], rr)
 }
 
-func (z *testZone) delegate(child *testZone) {
+func (z *testZone) delegate(child *testZone) { z.delegateTTL(child, 3600) }
+
+// delegateTTL delegates to child with the given TTL on the delegation NS and glue records.
+func (z *testZone) delegateTTL(child *testZone, ttl uint32) {
 	z.cuts[child.name] = true
-	z.add(&dns.NS{Hdr: dns.RR_Header{Name: child.name, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 3600}, Ns: child.nsName()})
+	z.add(&dns.NS{Hdr: dns.RR_Header{Name: child.name, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: ttl}, Ns: child.nsName()})
 	z.add(child.key.ToDS(dns.SHA256))
-	z.add(&dns.A{Hdr: dns.RR_Header{Name: child.nsName(), Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600}, A: net.ParseIP(child.ip)})
+	z.add(&dns.A{Hdr: dns.RR_Header{Name: child.nsName(), Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl}, A: net.ParseIP(child.ip)})
 }
 
 func (z *testZone) finalise() {
@@ -273,6 +276,12 @@ func freeUDPPort(t *testing.T) int {
 // startTestHierarchy starts the four authoritative servers and returns a resolver
 // pointed at them.
 func startTestHierarchy(t *testing.T, opts ...Option) (*Resolver, map[string]*testZone) {
+	return startTestHierarchyTTL(t, 3600, 3600, opts...)
+}
+
+// startTestHierarchyTTL is startTestHierarchy with custom TTLs on the delegations
+// au. -> hydra-dns.au. and hydra-dns.au. -> falcon512-sydney.hydra-dns.au.
+func startTestHierarchyTTL(t *testing.T, hydraNSTTL, falconNSTTL uint32, opts ...Option) (*Resolver, map[string]*testZone) {
 	t.Helper()
 
 	root := newTestZone(t, ".", "127.0.0.1")
@@ -281,8 +290,8 @@ func startTestHierarchy(t *testing.T, opts ...Option) (*Resolver, map[string]*te
 	falcon := newTestZone(t, "falcon512-sydney.hydra-dns.au.", "127.0.0.4")
 
 	root.delegate(au)
-	au.delegate(hydra)
-	hydra.delegate(falcon)
+	au.delegateTTL(hydra, hydraNSTTL)
+	hydra.delegateTTL(falcon, falconNSTTL)
 	for _, l := range []string{"test", "test2", "test3"} {
 		falcon.add(&dns.A{Hdr: dns.RR_Header{Name: l + "." + falcon.name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP("192.0.2.1")})
 	}
@@ -475,4 +484,43 @@ func TestIntegration_ContextCancelled(t *testing.T) {
 	cancel()
 	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
 	require.ErrorIs(t, resp.Err, context.Canceled)
+}
+
+// The parent's delegation (hydra-dns.au. NS, TTL 1s) expires while the child zone
+// (falcon512-sydney.hydra-dns.au.) is still cached. The next query re-learns hydra-dns.au.
+// from au., then skips straight to the cached child zone, so hydra-dns.au. never hands
+// out the child's DS.
+func TestIntegration_ParentZoneExpiresBeforeChild(t *testing.T) {
+	r, _ := startTestHierarchyTTL(t, 1, 3600)
+	ctx := context.Background()
+
+	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	require.NoError(t, resp.Err)
+	require.Equal(t, dnssec.Secure, resp.Auth)
+
+	time.Sleep(2100 * time.Millisecond) // hydra-dns.au. expires, falcon512-sydney.hydra-dns.au. does not
+
+	resp = r.Exchange(ctx, dsTestQuery("test2.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	require.NoError(t, resp.Err)
+	require.Equal(t, dnssec.Secure, resp.Auth)
+}
+
+// The child's delegation (falcon512-sydney.hydra-dns.au. NS, TTL 1s) expires while its
+// answer (TTL 300s) is still cached. The next query for the same name is sent to the
+// parent zone hydra-dns.au., expecting a referral, but the cache returns the child's
+// signed answer, which then gets attributed to hydra-dns.au.
+// Old code: "missing DS record"; v1.1.2: "domain names are the same ... hydra-dns.au.".
+func TestIntegration_ChildZoneExpiresBeforeCachedAnswer(t *testing.T) {
+	r, _ := startTestHierarchyTTL(t, 3600, 1)
+	ctx := context.Background()
+
+	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	require.NoError(t, resp.Err)
+	require.Equal(t, dnssec.Secure, resp.Auth)
+
+	time.Sleep(2100 * time.Millisecond) // the falcon zone expires, its answer stays cached
+
+	resp = r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	require.NoError(t, resp.Err)
+	require.Equal(t, dnssec.Secure, resp.Auth)
 }

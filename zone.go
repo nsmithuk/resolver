@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,7 +74,9 @@ func (z *zoneImpl) exchange(ctx context.Context, m *dns.Msg) *Response {
 			if !errors.Is(err, cache.ErrCacheMiss) && !errors.Is(err, cache.ErrCacheExpired) && !errors.Is(err, cache.ErrNotValidated) {
 				Log.Warningf("error trying to perform a cache lookup for zone [%s]: %w", z.zoneName, err)
 			}
-		} else if msg != nil {
+		} else if msg != nil && !recordsSignedOutsideZone(slices.Concat(msg.Answer, msg.Ns), z.zoneName) {
+			// The cache is keyed by question only. Only use an entry that this zone signed:
+			// a child zone's answer must not be served (and validated) as this zone's response.
 			shortId := "unknown"
 			iteration := uint32(0)
 			if trace, _ := ctx.Value(CtxTrace).(*Trace); trace != nil {
