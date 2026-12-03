@@ -14,6 +14,8 @@ type Response struct {
 	Duration time.Duration
 	Doe      dnssec.DenialOfExistenceState
 	Auth     dnssec.AuthenticationResult
+
+	zone string // the zone that gave this answer; recorded with it in the cache
 }
 
 func (r *Response) HasError() bool {
