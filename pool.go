@@ -222,7 +222,15 @@ func (pool *nameserverPool) enrich(records []dns.RR) {
 	}
 
 	// Any pending hostname that now has at least one address is no longer pending.
-	pool.hostsWithoutAddresses = slices.Clip(slices.DeleteFunc(pool.hostsWithoutAddresses, pool.hostResolved))
+	// Build a new slice rather than filtering in place (slices.DeleteFunc), so the
+	// backing array is never mutated under a reader that took the old slice header.
+	pending := make([]string, 0, len(pool.hostsWithoutAddresses))
+	for _, hostname := range pool.hostsWithoutAddresses {
+		if !pool.hostResolved(hostname) {
+			pending = append(pending, hostname)
+		}
+	}
+	pool.hostsWithoutAddresses = pending
 
 	if pool.expires.Load() > 0 {
 		expires := time.Now().Add(time.Duration(ttl) * time.Second)
