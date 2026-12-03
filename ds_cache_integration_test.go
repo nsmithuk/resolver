@@ -42,6 +42,7 @@ type testZone struct {
 	server *dns.Server
 
 	dropDS       atomic.Bool // fault injection: don't answer DS queries
+	dropDSNoCD   atomic.Bool // fault injection: only drop DS queries without CD (i.e. the DS prefetch)
 	coreDNSStyle bool        // add apex NS to authority and glue to additional on answers
 }
 
@@ -189,7 +190,7 @@ func (z *testZone) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	m.Authoritative = true
 	q := r.Question[0]
 	qname := dns.CanonicalName(q.Name)
-	if q.Qtype == dns.TypeDS && z.dropDS.Load() {
+	if q.Qtype == dns.TypeDS && (z.dropDS.Load() || (z.dropDSNoCD.Load() && !r.CheckingDisabled)) {
 		return // simulate packet loss / timeout
 	}
 	do := r.IsEdns0() != nil && r.IsEdns0().Do()
@@ -382,9 +383,24 @@ func TestIntegration_DSQueryDoesNotPoisonValidation(t *testing.T) {
 	require.Equal(t, dnssec.Secure, resp.Auth)
 }
 
-// A DS lookup that is lost (timeout, packet loss) on the warm path must not
-// surface as a confusing "missing DS record" error, and must not stick.
-func TestIntegration_LostDSLinkFetch(t *testing.T) {
+// A lost DS prefetch (timeout, packet loss) on the warm path used to leave a gap in the
+// chain that surfaced as "missing DS record". The authenticator now re-fetches it.
+func TestIntegration_LostDSPrefetchIsRepaired(t *testing.T) {
+	r, zones := startTestHierarchy(t, WithTimeouts(200*time.Millisecond, 200*time.Millisecond, time.Second, time.Second))
+	ctx := context.Background()
+	hydra := zones["hydra-dns.au."]
+
+	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	require.NoError(t, resp.Err)
+
+	hydra.dropDSNoCD.Store(true) // the prefetch is lost, the re-fetch gets through
+	resp = r.Exchange(ctx, dsTestQuery("test2.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	require.NoError(t, resp.Err)
+	require.Equal(t, dnssec.Secure, resp.Auth)
+}
+
+// If the DS can't be fetched at all, the error must say so (and not stick).
+func TestIntegration_UnreachableDSReportsCause(t *testing.T) {
 	r, zones := startTestHierarchy(t, WithTimeouts(200*time.Millisecond, 200*time.Millisecond, time.Second, time.Second))
 	ctx := context.Background()
 	hydra := zones["hydra-dns.au."]
@@ -394,14 +410,44 @@ func TestIntegration_LostDSLinkFetch(t *testing.T) {
 
 	hydra.dropDS.Store(true)
 	resp = r.Exchange(ctx, dsTestQuery("test2.falcon512-sydney.hydra-dns.au.", dns.TypeA))
-	t.Logf("with DS lost: auth=%s err=%v", resp.Auth, resp.Err)
-	require.Error(t, resp.Err)
-	require.NotContains(t, resp.Err.Error(), "missing DS record")
+	require.ErrorIs(t, resp.Err, dnssec.ErrUnableToFetchDSRecord)
+	require.NotEqual(t, dnssec.Secure, resp.Auth)
 
 	hydra.dropDS.Store(false)
 	resp = r.Exchange(ctx, dsTestQuery("test3.falcon512-sydney.hydra-dns.au.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
+}
+
+// Several missing links (e.g. uk. answering for co.uk. and example.co.uk. without
+// referrals): the fetch recurses until the chain connects to a trusted DS.
+func TestIntegration_MissingDSFetchRecurses(t *testing.T) {
+	r, zones := startTestHierarchy(t)
+	ctx := context.Background()
+
+	// Learn all zones.
+	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	require.NoError(t, resp.Err)
+
+	get := func(name string, qtype uint16, z *testZone) *dns.Msg {
+		c := new(dns.Client)
+		port := r.config.dnsPort
+		m, _, err := c.Exchange(dsTestQuery(name, qtype), net.JoinHostPort(z.ip, port))
+		require.NoError(t, err)
+		return m
+	}
+
+	q := dns.Question{Name: "test.falcon512-sydney.hydra-dns.au.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	a := dnssec.NewAuth(ctx, q, dnssec.WithTrustAnchors(r.config.trustAnchors), dnssec.WithDSFetcher(r.fetchDS))
+	wrap := func(name string) dnssec.Zone { return &authZoneWrapper{ctx: ctx, zone: r.zones.get(name)} }
+
+	// Only the root's DS for au. and the final answer: au.->hydra and hydra->falcon are missing.
+	require.NoError(t, a.AddResponse(wrap("."), get("au.", dns.TypeDS, zones["."])))
+	require.NoError(t, a.AddResponse(wrap("falcon512-sydney.hydra-dns.au."), get(q.Name, dns.TypeA, zones["falcon512-sydney.hydra-dns.au."])))
+
+	state, _, err := a.Result()
+	require.NoError(t, err)
+	require.Equal(t, dnssec.Secure, state)
 }
 
 // CoreDNS adds the zone's NS RRset and unsigned glue to positive answers. The
@@ -420,4 +466,13 @@ func TestIntegration_UnsignedGlueNotCachedAsSecure(t *testing.T) {
 	require.NoError(t, resp.Err, "query for the nameserver name failed after its glue was cached")
 	require.Equal(t, dnssec.Secure, resp.Auth)
 	require.True(t, recordsOfTypeExist(resp.Msg.Answer, dns.TypeRRSIG))
+}
+
+// A cancelled context stops resolution instead of running to completion.
+func TestIntegration_ContextCancelled(t *testing.T) {
+	r, _ := startTestHierarchy(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	require.ErrorIs(t, resp.Err, context.Canceled)
 }

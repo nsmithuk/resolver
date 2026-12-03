@@ -70,7 +70,7 @@ func (resolver *Resolver) exchange(ctx context.Context, qmsg *dns.Msg) *Response
 	// so we skip it: no AD bit and no SERVFAIL for bogus data.
 	var auth *authenticator
 	if isSetDO(qmsg) && !qmsg.CheckingDisabled {
-		auth = newAuthenticator(ctx, qmsg.Question[0], resolver.config)
+		auth = newAuthenticator(ctx, qmsg.Question[0], resolver.config, resolver.fetchDS)
 		defer auth.close()
 	}
 
@@ -118,6 +118,11 @@ func (resolver *Resolver) exchange(ctx context.Context, qmsg *dns.Msg) *Response
 	var z zone = knownZones[0]
 
 	for ; d.more(); d.next() {
+		// Stop as soon as the caller gives up (client went away, or the overall deadline passed).
+		if err := ctx.Err(); err != nil {
+			return newResponseError(fmt.Errorf("%w: %w", ErrUnableToResolveAnswer, err))
+		}
+
 		if counter.Add(1) > resolver.config.maxQueriesPerRequest {
 			return newResponseError(fmt.Errorf("%w. value is currently set to: %d", ErrMaxQueriesPerRequestReached, resolver.config.maxQueriesPerRequest))
 		}

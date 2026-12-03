@@ -26,14 +26,14 @@ type authenticator struct {
 type authenticatorInput struct {
 	z   zone
 	msg *dns.Msg
-	err error // set when an input could not be obtained; reported instead of processed
 }
 
-func newAuthenticator(ctx context.Context, question dns.Question, config *Config) *authenticator {
+func newAuthenticator(ctx context.Context, question dns.Question, config *Config, fetchDS dnssec.DSFetcher) *authenticator {
 	a := dnssec.NewAuth(ctx, question,
 		dnssec.WithTrustAnchors(config.trustAnchors),
 		dnssec.WithMaxAllowedTTL(config.maxAllowedTTL),
 		dnssec.WithLogger(config.loggerOrDefault()),
+		dnssec.WithDSFetcher(fetchDS),
 	)
 	auth := &authenticator{
 		ctx:        ctx,
@@ -70,20 +70,14 @@ func (a *authenticator) addDelegationSignerLink(z zone, qname string, udpsize ui
 		dsMsg.RecursionDesired = false
 		response := z.exchange(a.ctx, dsMsg)
 
-		// If we can't get this link, the chain has a gap. Silently dropping it makes the
-		// authenticator validate the child against the grandparent's DS records, which
-		// surfaces as a misleading "missing DS record" error. Report the real cause instead.
-		in := authenticatorInput{z: z}
-		switch {
-		case response.HasError():
-			in.err = fmt.Errorf("%w [%s] from zone [%s]: %w", dnssec.ErrUnableToFetchDSRecord, dsMsg.Question[0].Name, z.name(), response.Err)
-		case response.IsEmpty():
-			in.err = fmt.Errorf("%w [%s] from zone [%s]: empty response", dnssec.ErrUnableToFetchDSRecord, dsMsg.Question[0].Name, z.name())
-		default:
-			in.msg = response.Msg
+		if response.IsEmpty() || response.HasError() {
+			// This leaves a gap in the chain. The authenticator detects it (the next zone's
+			// signer won't match) and re-fetches the DS through the resolver's DSFetcher.
+			Log.Debugf("prefetching DS [%s] from zone [%s] failed: %v", qname, z.name(), response.Err)
+			return
 		}
 		a.processing.Add(1)
-		a.queue <- in
+		a.queue <- authenticatorInput{z: z, msg: response.Msg}
 	}()
 }
 
@@ -98,10 +92,7 @@ func (a *authenticator) addResponse(z zone, msg *dns.Msg) error {
 
 func (a *authenticator) start() {
 	for in := range a.queue {
-		err := in.err
-		if err == nil {
-			err = a.auth.AddResponse(&authZoneWrapper{ctx: a.ctx, zone: in.z}, in.msg)
-		}
+		err := a.auth.AddResponse(&authZoneWrapper{ctx: a.ctx, zone: in.z}, in.msg)
 		if err != nil {
 			// `Errors` is only accessible from this thread when processing is !Done().
 			a.errors = append(a.errors, err)
@@ -151,4 +142,40 @@ func (wrapper *authZoneWrapper) Name() string {
 // GetDNSKEYRecords Looks up the DNSKEY records for the given QName, in the zone.
 func (wrapper *authZoneWrapper) GetDNSKEYRecords() ([]dns.RR, error) {
 	return wrapper.zone.dnskeys(wrapper.ctx)
+}
+
+// fetchDS implements dnssec.DSFetcher. It resolves name/DS (which the resolver sends to
+// the parent zone) and returns the response with the zone that signed it.
+// Checking is disabled for the lookup: the caller's authenticator validates it as part
+// of its own chain, against the DS records it already trusts.
+func (resolver *Resolver) fetchDS(ctx context.Context, name string) (dnssec.Zone, *dns.Msg, error) {
+	q := new(dns.Msg)
+	q.SetQuestion(dns.Fqdn(name), dns.TypeDS)
+	q.SetEdns0(resolver.config.udpsize, true)
+	q.CheckingDisabled = true
+
+	response := resolver.exchange(ctx, q)
+	if response.HasError() {
+		return nil, nil, response.Err
+	}
+	if response.IsEmpty() {
+		return nil, nil, ErrEmptyResponse
+	}
+
+	var signer string
+	for _, rr := range append(append([]dns.RR{}, response.Msg.Answer...), response.Msg.Ns...) {
+		if sig, ok := rr.(*dns.RRSIG); ok {
+			signer = canonicalName(sig.SignerName)
+			break
+		}
+	}
+	if signer == "" {
+		return nil, nil, fmt.Errorf("DS response for [%s] is not signed", name)
+	}
+
+	z := resolver.zones.get(signer)
+	if z == nil {
+		return nil, nil, fmt.Errorf("DS response for [%s] signed by unknown zone [%s]", name, signer)
+	}
+	return &authZoneWrapper{ctx: ctx, zone: z}, response.Msg, nil
 }

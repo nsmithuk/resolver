@@ -21,6 +21,8 @@ type Authenticator struct {
 
 	results []*result
 
+	dsLookups int // number of missing DS RRsets fetched so far, to bound recursion
+
 	verify func(ctx context.Context, zone Zone, msg *dns.Msg, dsRecordsFromParent []*dns.DS, requireAllSignaturesValid bool) (AuthenticationResult, *result, error)
 }
 
