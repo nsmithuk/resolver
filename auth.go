@@ -26,6 +26,7 @@ type authenticator struct {
 type authenticatorInput struct {
 	z   zone
 	msg *dns.Msg
+	err error // set when an input could not be obtained; reported instead of processed
 }
 
 func newAuthenticator(ctx context.Context, question dns.Question, config *Config) *authenticator {
@@ -68,10 +69,21 @@ func (a *authenticator) addDelegationSignerLink(z zone, qname string, udpsize ui
 		dsMsg.SetEdns0(udpsize, true)
 		dsMsg.RecursionDesired = false
 		response := z.exchange(a.ctx, dsMsg)
-		if !response.IsEmpty() && !response.HasError() {
-			a.processing.Add(1)
-			a.queue <- authenticatorInput{z, response.Msg}
+
+		// If we can't get this link, the chain has a gap. Silently dropping it makes the
+		// authenticator validate the child against the grandparent's DS records, which
+		// surfaces as a misleading "missing DS record" error. Report the real cause instead.
+		in := authenticatorInput{z: z}
+		switch {
+		case response.HasError():
+			in.err = fmt.Errorf("%w [%s] from zone [%s]: %w", dnssec.ErrUnableToFetchDSRecord, dsMsg.Question[0].Name, z.name(), response.Err)
+		case response.IsEmpty():
+			in.err = fmt.Errorf("%w [%s] from zone [%s]: empty response", dnssec.ErrUnableToFetchDSRecord, dsMsg.Question[0].Name, z.name())
+		default:
+			in.msg = response.Msg
 		}
+		a.processing.Add(1)
+		a.queue <- in
 	}()
 }
 
@@ -80,13 +92,16 @@ func (a *authenticator) addResponse(z zone, msg *dns.Msg) error {
 		return nil
 	}
 	a.processing.Add(1)
-	a.queue <- authenticatorInput{z, msg}
+	a.queue <- authenticatorInput{z: z, msg: msg}
 	return nil
 }
 
 func (a *authenticator) start() {
 	for in := range a.queue {
-		err := a.auth.AddResponse(&authZoneWrapper{ctx: a.ctx, zone: in.z}, in.msg)
+		err := in.err
+		if err == nil {
+			err = a.auth.AddResponse(&authZoneWrapper{ctx: a.ctx, zone: in.z}, in.msg)
+		}
 		if err != nil {
 			// `Errors` is only accessible from this thread when processing is !Done().
 			a.errors = append(a.errors, err)
@@ -105,10 +120,7 @@ func (a *authenticator) result() (dnssec.AuthenticationResult, dnssec.DenialOfEx
 		if len(a.errors) == 1 {
 			return 0, 0, a.errors[0]
 		}
-		err := errors.New("multiple errors found: ")
-		for _, e := range a.errors {
-			err = fmt.Errorf("%w: %w", err, e)
-		}
+		return 0, 0, fmt.Errorf("multiple errors found: %w", errors.Join(a.errors...))
 	}
 
 	return a.auth.Result()
