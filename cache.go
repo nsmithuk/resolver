@@ -6,14 +6,13 @@ import (
 )
 
 type CacheInterface interface {
-	Get(qmsg *dns.Msg) (*dns.Msg, error)
-	// Update inserts msg into the cache with the validation status that was
-	// determined for it (Indeterminate when no validation was performed).
+	// Get returns the cached response for qmsg, if it was recorded for zone.
+	Get(qmsg *dns.Msg, zone string) (*dns.Msg, error)
+	// Update inserts msg, as answered by zone, into the cache with the validation
+	// status that was determined for it (Indeterminate when no validation was performed).
+	// Entries are only returned to the zone that answered: the cache is keyed by name
+	// and type, so otherwise a child zone's answer could be served as its parent's.
 	// It is called once, after validation. A Bogus status evicts any existing
 	// entries instead of caching: bogus data must never be served.
-	Update(question dns.Question, msg *dns.Msg, status cache.ValidationStatus) error
-	// GetForZone and UpdateForZone are Get and Update, with entries tied to the zone that
-	// answered: an entry is only returned to that zone.
-	GetForZone(qmsg *dns.Msg, zone string) (*dns.Msg, error)
-	UpdateForZone(zone string, question dns.Question, msg *dns.Msg, status cache.ValidationStatus) error
+	Update(zone string, question dns.Question, msg *dns.Msg, status cache.ValidationStatus) error
 }

@@ -396,7 +396,7 @@ func (resolver *Resolver) finaliseResponse(ctx context.Context, auth *authentica
 		}
 		rcodeCacheable := response.Msg.Rcode == dns.RcodeSuccess || response.Msg.Rcode == dns.RcodeNameError
 		if status == cache.Bogus || (rcodeCacheable && !response.HasError()) {
-			if err := resolver.config.cache.UpdateForZone(response.zone, qmsg.Question[0], response.Msg, status); err != nil {
+			if err := resolver.config.cache.Update(response.zone, qmsg.Question[0], response.Msg, status); err != nil {
 				Log.Warningf("error trying to update cache after validation: %v", err)
 			}
 		}

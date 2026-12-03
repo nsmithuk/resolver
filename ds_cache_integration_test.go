@@ -19,13 +19,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// This file builds a small, fully signed DNS hierarchy served by in-process
-// authoritative servers on loopback addresses:
+// This file builds a small DNS hierarchy under the reserved .test TLD, served by
+// in-process authoritative servers on loopback addresses:
 //
-//	.                              127.0.0.1
-//	au.                            127.0.0.2
-//	hydra-dns.au.                  127.0.0.3
-//	falcon512-sydney.hydra-dns.au. 127.0.0.4
+//	.                      127.0.0.1
+//	test.                  127.0.0.2
+//	parent.test.           127.0.0.3
+//	child.parent.test.     127.0.0.4  (signed)
+//	insecure.parent.test.  127.0.0.5  (unsigned: an insecure delegation)
 //
 // Each server is authoritative for exactly one zone (like the testbed, where the
 // location zones live on their own nameserver), so a DS query for a zone apex
@@ -76,7 +77,7 @@ func newTestZone(t *testing.T, name, ip string) *testZone {
 
 func (z *testZone) nsName() string {
 	if z.name == "." {
-		return "ns.root-servers.test."
+		return "ns.root-servers.invalid."
 	}
 	return "ns." + z.name
 }
@@ -279,7 +280,7 @@ func freeUDPPort(t *testing.T) int {
 			return port
 		}
 	}
-	t.Skip("could not find a free port on 127.0.0.1-4")
+	t.Skip("could not find a free port on 127.0.0.1-5")
 	return 0
 }
 
@@ -290,27 +291,27 @@ func startTestHierarchy(t *testing.T, opts ...Option) (*Resolver, map[string]*te
 }
 
 // startTestHierarchyTTL is startTestHierarchy with custom TTLs on the delegations
-// au. -> hydra-dns.au. and hydra-dns.au. -> falcon512-sydney.hydra-dns.au.
-func startTestHierarchyTTL(t *testing.T, hydraNSTTL, falconNSTTL uint32, opts ...Option) (*Resolver, map[string]*testZone) {
+// test. -> parent.test. and parent.test. -> child.parent.test. (and insecure.parent.test.)
+func startTestHierarchyTTL(t *testing.T, parentNSTTL, childNSTTL uint32, opts ...Option) (*Resolver, map[string]*testZone) {
 	t.Helper()
 
 	root := newTestZone(t, ".", "127.0.0.1")
-	au := newTestZone(t, "au.", "127.0.0.2")
-	hydra := newTestZone(t, "hydra-dns.au.", "127.0.0.3")
-	falcon := newTestZone(t, "falcon512-sydney.hydra-dns.au.", "127.0.0.4")
-	na := newTestZone(t, "na-sydney.hydra-dns.au.", "127.0.0.5") // unsigned, like the testbed's NA zone
-	na.unsigned = true
-	delete(na.rrs[na.name], dns.TypeDNSKEY)
+	tld := newTestZone(t, "test.", "127.0.0.2")
+	parent := newTestZone(t, "parent.test.", "127.0.0.3")
+	child := newTestZone(t, "child.parent.test.", "127.0.0.4")
+	insecure := newTestZone(t, "insecure.parent.test.", "127.0.0.5") // unsigned, like the testbed's NA zones
+	insecure.unsigned = true
+	delete(insecure.rrs[insecure.name], dns.TypeDNSKEY)
 
-	root.delegate(au)
-	au.delegateTTL(hydra, hydraNSTTL)
-	hydra.delegateTTL(falcon, falconNSTTL)
-	hydra.delegateTTL(na, falconNSTTL)
-	na.add(&dns.A{Hdr: dns.RR_Header{Name: "test." + na.name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP("192.0.2.2")})
-	for _, l := range []string{"test", "test2", "test3"} {
-		falcon.add(&dns.A{Hdr: dns.RR_Header{Name: l + "." + falcon.name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP("192.0.2.1")})
+	root.delegate(tld)
+	tld.delegateTTL(parent, parentNSTTL)
+	parent.delegateTTL(child, childNSTTL)
+	parent.delegateTTL(insecure, childNSTTL)
+	insecure.add(&dns.A{Hdr: dns.RR_Header{Name: "www." + insecure.name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP("192.0.2.2")})
+	for _, l := range []string{"www", "www2", "www3"} {
+		child.add(&dns.A{Hdr: dns.RR_Header{Name: l + "." + child.name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP("192.0.2.1")})
 	}
-	zones := map[string]*testZone{".": root, "au.": au, "hydra-dns.au.": hydra, falcon.name: falcon, na.name: na}
+	zones := map[string]*testZone{".": root, "test.": tld, "parent.test.": parent, child.name: child, insecure.name: insecure}
 	for _, z := range zones {
 		z.finalise()
 	}
@@ -360,12 +361,12 @@ func TestIntegration_SecureChain(t *testing.T) {
 	r, _ := startTestHierarchy(t)
 	ctx := context.Background()
 
-	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp := r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 
 	// Warm: zones are now known, DS records are fetched via addDelegationSignerLink.
-	resp = r.Exchange(ctx, dsTestQuery("test2.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp = r.Exchange(ctx, dsTestQuery("www2.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 }
@@ -375,34 +376,34 @@ func TestIntegration_SecureChain(t *testing.T) {
 func TestIntegration_DSQueryForKnownZoneGoesToParent(t *testing.T) {
 	r, zones := startTestHierarchy(t)
 	ctx := context.Background()
-	falcon := zones["falcon512-sydney.hydra-dns.au."]
+	child := zones["child.parent.test."]
 
-	// Learn the falcon zone.
-	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	// Learn the child zone.
+	resp := r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 
-	resp = r.Exchange(ctx, dsTestQuery(falcon.name, dns.TypeDS))
+	resp = r.Exchange(ctx, dsTestQuery(child.name, dns.TypeDS))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dns.RcodeSuccess, resp.Msg.Rcode)
 	require.True(t, recordsOfTypeExist(resp.Msg.Answer, dns.TypeDS), "expected the DS RRset from the parent, got:\n%s", resp.Msg)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 }
 
-// Reproduces: "resolver failed: missing DS record: falcon512-sydney.hydra-dns.au."
+// Reproduces: "resolver failed: missing DS record: child.parent.test."
 // After someone asks for the DS of a known zone, all later DNSSEC queries for
 // names in that zone fail until the cache entry expires (or a restart).
 func TestIntegration_DSQueryDoesNotPoisonValidation(t *testing.T) {
 	r, zones := startTestHierarchy(t)
 	ctx := context.Background()
-	falcon := zones["falcon512-sydney.hydra-dns.au."]
+	child := zones["child.parent.test."]
 
-	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp := r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 
-	_ = r.Exchange(ctx, dsTestQuery(falcon.name, dns.TypeDS))
+	_ = r.Exchange(ctx, dsTestQuery(child.name, dns.TypeDS))
 
-	resp = r.Exchange(ctx, dsTestQuery("test3.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp = r.Exchange(ctx, dsTestQuery("www3.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 }
@@ -412,13 +413,13 @@ func TestIntegration_DSQueryDoesNotPoisonValidation(t *testing.T) {
 func TestIntegration_LostDSPrefetchIsRepaired(t *testing.T) {
 	r, zones := startTestHierarchy(t, WithTimeouts(200*time.Millisecond, 200*time.Millisecond, time.Second, time.Second))
 	ctx := context.Background()
-	hydra := zones["hydra-dns.au."]
+	parent := zones["parent.test."]
 
-	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp := r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 
-	hydra.dropDSNoCD.Store(true) // the prefetch is lost, the re-fetch gets through
-	resp = r.Exchange(ctx, dsTestQuery("test2.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	parent.dropDSNoCD.Store(true) // the prefetch is lost, the re-fetch gets through
+	resp = r.Exchange(ctx, dsTestQuery("www2.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 }
@@ -427,18 +428,18 @@ func TestIntegration_LostDSPrefetchIsRepaired(t *testing.T) {
 func TestIntegration_UnreachableDSReportsCause(t *testing.T) {
 	r, zones := startTestHierarchy(t, WithTimeouts(200*time.Millisecond, 200*time.Millisecond, time.Second, time.Second))
 	ctx := context.Background()
-	hydra := zones["hydra-dns.au."]
+	parent := zones["parent.test."]
 
-	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp := r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 
-	hydra.dropDS.Store(true)
-	resp = r.Exchange(ctx, dsTestQuery("test2.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	parent.dropDS.Store(true)
+	resp = r.Exchange(ctx, dsTestQuery("www2.child.parent.test.", dns.TypeA))
 	require.ErrorIs(t, resp.Err, dnssec.ErrUnableToFetchDSRecord)
 	require.NotEqual(t, dnssec.Secure, resp.Auth)
 
-	hydra.dropDS.Store(false)
-	resp = r.Exchange(ctx, dsTestQuery("test3.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	parent.dropDS.Store(false)
+	resp = r.Exchange(ctx, dsTestQuery("www3.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 }
@@ -450,7 +451,7 @@ func TestIntegration_MissingDSFetchRecurses(t *testing.T) {
 	ctx := context.Background()
 
 	// Learn all zones.
-	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp := r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 
 	get := func(name string, qtype uint16, z *testZone) *dns.Msg {
@@ -461,13 +462,13 @@ func TestIntegration_MissingDSFetchRecurses(t *testing.T) {
 		return m
 	}
 
-	q := dns.Question{Name: "test.falcon512-sydney.hydra-dns.au.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	q := dns.Question{Name: "www.child.parent.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
 	a := dnssec.NewAuth(ctx, q, dnssec.WithTrustAnchors(r.config.trustAnchors), dnssec.WithDSFetcher(r.fetchDS))
 	wrap := func(name string) dnssec.Zone { return &authZoneWrapper{ctx: ctx, zone: r.zones.get(name)} }
 
-	// Only the root's DS for au. and the final answer: au.->hydra and hydra->falcon are missing.
-	require.NoError(t, a.AddResponse(wrap("."), get("au.", dns.TypeDS, zones["."])))
-	require.NoError(t, a.AddResponse(wrap("falcon512-sydney.hydra-dns.au."), get(q.Name, dns.TypeA, zones["falcon512-sydney.hydra-dns.au."])))
+	// Only the root's DS for test. and the final answer: test.->parent and parent->child are missing.
+	require.NoError(t, a.AddResponse(wrap("."), get("test.", dns.TypeDS, zones["."])))
+	require.NoError(t, a.AddResponse(wrap("child.parent.test."), get(q.Name, dns.TypeA, zones["child.parent.test."])))
 
 	state, _, err := a.Result()
 	require.NoError(t, err)
@@ -479,14 +480,14 @@ func TestIntegration_MissingDSFetchRecurses(t *testing.T) {
 func TestIntegration_UnsignedGlueNotCachedAsSecure(t *testing.T) {
 	r, zones := startTestHierarchy(t)
 	ctx := context.Background()
-	falcon := zones["falcon512-sydney.hydra-dns.au."]
-	falcon.coreDNSStyle = true
+	child := zones["child.parent.test."]
+	child.coreDNSStyle = true
 
-	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp := r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 
-	resp = r.Exchange(ctx, dsTestQuery(falcon.nsName(), dns.TypeA))
+	resp = r.Exchange(ctx, dsTestQuery(child.nsName(), dns.TypeA))
 	require.NoError(t, resp.Err, "query for the nameserver name failed after its glue was cached")
 	require.Equal(t, dnssec.Secure, resp.Auth)
 	require.True(t, recordsOfTypeExist(resp.Msg.Answer, dns.TypeRRSIG))
@@ -497,45 +498,45 @@ func TestIntegration_ContextCancelled(t *testing.T) {
 	r, _ := startTestHierarchy(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp := r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
 	require.ErrorIs(t, resp.Err, context.Canceled)
 }
 
-// The parent's delegation (hydra-dns.au. NS, TTL 1s) expires while the child zone
-// (falcon512-sydney.hydra-dns.au.) is still cached. The next query re-learns hydra-dns.au.
-// from au., then skips straight to the cached child zone, so hydra-dns.au. never hands
+// The parent's delegation (parent.test. NS, TTL 1s) expires while the child zone
+// (child.parent.test.) is still cached. The next query re-learns parent.test.
+// from test., then skips straight to the cached child zone, so parent.test. never hands
 // out the child's DS.
 func TestIntegration_ParentZoneExpiresBeforeChild(t *testing.T) {
 	r, _ := startTestHierarchyTTL(t, 1, 3600)
 	ctx := context.Background()
 
-	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp := r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 
-	time.Sleep(2100 * time.Millisecond) // hydra-dns.au. expires, falcon512-sydney.hydra-dns.au. does not
+	time.Sleep(2100 * time.Millisecond) // parent.test. expires, child.parent.test. does not
 
-	resp = r.Exchange(ctx, dsTestQuery("test2.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp = r.Exchange(ctx, dsTestQuery("www2.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 }
 
-// The child's delegation (falcon512-sydney.hydra-dns.au. NS, TTL 1s) expires while its
+// The child's delegation (child.parent.test. NS, TTL 1s) expires while its
 // answer (TTL 300s) is still cached. The next query for the same name is sent to the
-// parent zone hydra-dns.au., expecting a referral, but the cache returns the child's
-// signed answer, which then gets attributed to hydra-dns.au.
-// Old code: "missing DS record"; v1.1.2: "domain names are the same ... hydra-dns.au.".
+// parent zone parent.test., expecting a referral, but the cache returns the child's
+// signed answer, which then gets attributed to parent.test.
+// Old code: "missing DS record"; v1.1.2: "domain names are the same ... parent.test.".
 func TestIntegration_ChildZoneExpiresBeforeCachedAnswer(t *testing.T) {
 	r, _ := startTestHierarchyTTL(t, 3600, 1)
 	ctx := context.Background()
 
-	resp := r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp := r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 
-	time.Sleep(2100 * time.Millisecond) // the falcon zone expires, its answer stays cached
+	time.Sleep(2100 * time.Millisecond) // the child zone expires, its answer stays cached
 
-	resp = r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
+	resp = r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
 }
@@ -546,13 +547,13 @@ func TestIntegration_UnsignedChildZoneExpiresBeforeCachedAnswer(t *testing.T) {
 	r, _ := startTestHierarchyTTL(t, 3600, 1)
 	ctx := context.Background()
 
-	resp := r.Exchange(ctx, dsTestQuery("test.na-sydney.hydra-dns.au.", dns.TypeA))
+	resp := r.Exchange(ctx, dsTestQuery("www.insecure.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Insecure, resp.Auth)
 
-	time.Sleep(2100 * time.Millisecond) // the NA zone expires, its answer stays cached
+	time.Sleep(2100 * time.Millisecond) // the insecure zone expires, its answer stays cached
 
-	resp = r.Exchange(ctx, dsTestQuery("test.na-sydney.hydra-dns.au.", dns.TypeA))
+	resp = r.Exchange(ctx, dsTestQuery("www.insecure.parent.test.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Insecure, resp.Auth)
 	require.Equal(t, dns.RcodeSuccess, resp.Msg.Rcode)

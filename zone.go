@@ -69,7 +69,7 @@ func (z *zoneImpl) exchange(ctx context.Context, m *dns.Msg) *Response {
 	z.calls.Add(1)
 
 	if z.config.cache != nil {
-		if msg, err := z.config.cache.GetForZone(m, z.zoneName); err != nil {
+		if msg, err := z.config.cache.Get(m, z.zoneName); err != nil {
 			if !errors.Is(err, cache.ErrCacheMiss) && !errors.Is(err, cache.ErrCacheExpired) && !errors.Is(err, cache.ErrNotValidated) {
 				Log.Warningf("error trying to perform a cache lookup for zone [%s]: %w", z.zoneName, err)
 			}
