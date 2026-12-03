@@ -34,6 +34,7 @@ type Cache struct {
 }
 
 type Entry struct {
+	Zone       string // zone that answered; "" matches any zone
 	Name       string
 	Type       uint16
 	Status     ValidationStatus
@@ -167,7 +168,7 @@ func minTTL(sets ...[]dns.RR) uint32 {
 
 // addEntry inserts an entry into the cache. An unvalidated insert never
 // overwrites a validated, non-expired entry.
-func (c *Cache) addEntry(k uint64, name string, rrtype uint16, records, signatures []dns.RR, rcode int, negative bool, ttl uint32, status ValidationStatus, now time.Time) {
+func (c *Cache) addEntry(k uint64, zone, name string, rrtype uint16, records, signatures []dns.RR, rcode int, negative bool, ttl uint32, status ValidationStatus, now time.Time) {
 	if ttl == 0 {
 		return
 	}
@@ -177,6 +178,7 @@ func (c *Cache) addEntry(k uint64, name string, rrtype uint16, records, signatur
 		}
 	}
 	c.cache.Add(k, &Entry{
+		Zone:       dns.CanonicalName(zone),
 		Name:       name,
 		Type:       rrtype,
 		Status:     status,
@@ -194,7 +196,12 @@ func (c *Cache) addEntry(k uint64, name string, rrtype uint16, records, signatur
 // granularity. Negative responses (NXDOMAIN / NODATA) are cached under the
 // question key. If status is Bogus, no records are inserted and any existing
 // entries for the message's keys are evicted: bogus data must never be served.
-func (c *Cache) UpdateWithTime(question dns.Question, msg *dns.Msg, status ValidationStatus, now time.Time) error {
+//
+// zone is the zone that answered. Its entries are only returned to that same zone
+// (see GetWithTime): the cache is keyed by name and type, so without it one zone could
+// be handed another zone's answer (e.g. a child zone's answer returned to its parent,
+// which then fails validation). An empty zone matches any zone.
+func (c *Cache) UpdateWithTime(zone string, question dns.Question, msg *dns.Msg, status ValidationStatus, now time.Time) error {
 	if msg == nil || len(msg.Question) == 0 {
 		return ErrEmptyQuestion
 	}
@@ -218,7 +225,7 @@ func (c *Cache) UpdateWithTime(question dns.Question, msg *dns.Msg, status Valid
 			continue
 		}
 		h := records[0].Header()
-		c.addEntry(k, h.Name, h.Rrtype, records, sigs[k], msg.Rcode, false, minTTL(records, sigs[k]), status, now)
+		c.addEntry(k, zone, h.Name, h.Rrtype, records, sigs[k], msg.Rcode, false, minTTL(records, sigs[k]), status, now)
 	}
 
 	// Negative caching: cache NXDOMAIN / NODATA responses under the question
@@ -249,15 +256,15 @@ func (c *Cache) UpdateWithTime(question dns.Question, msg *dns.Msg, status Valid
 			auth = append(auth, dns.Copy(rr))
 		}
 		if len(auth) > 0 {
-			c.addEntry(Key(question.Name, question.Qtype), question.Name, question.Qtype, auth, authSigs, msg.Rcode, true, minTTL(auth, authSigs), status, now)
+			c.addEntry(Key(question.Name, question.Qtype), zone, question.Name, question.Qtype, auth, authSigs, msg.Rcode, true, minTTL(auth, authSigs), status, now)
 		}
 	}
 	return nil
 }
 
 // Update uses time.now() for convenience.
-func (c *Cache) Update(question dns.Question, msg *dns.Msg, status ValidationStatus) error {
-	return c.UpdateWithTime(question, msg, status, time.Now())
+func (c *Cache) Update(zone string, question dns.Question, msg *dns.Msg, status ValidationStatus) error {
+	return c.UpdateWithTime(zone, question, msg, status, time.Now())
 }
 
 // copyRRs returns deep copies of rrs with each TTL decremented by elapsed
@@ -280,8 +287,9 @@ func copyRRs(rrs []dns.RR, elapsed uint32) []dns.RR {
 	return out
 }
 
-// Get returns an item from cache.
-func (c *Cache) GetWithTime(qmsg *dns.Msg, now time.Time) (*dns.Msg, error) {
+// GetWithTime returns an item from cache, if it was recorded for zone. An empty zone
+// (on either side) matches any zone.
+func (c *Cache) GetWithTime(qmsg *dns.Msg, zone string, now time.Time) (*dns.Msg, error) {
 	if qmsg == nil || len(qmsg.Question) == 0 {
 		return nil, ErrEmptyQuestion
 	}
@@ -300,6 +308,9 @@ func (c *Cache) GetWithTime(qmsg *dns.Msg, now time.Time) (*dns.Msg, error) {
 	// The key is only a 64-bit hash: verify the entry really belongs to this
 	// question before using it.
 	if dns.CanonicalName(val.Name) != dns.CanonicalName(question.Name) || val.Type != question.Qtype {
+		return msg, ErrCacheMiss
+	}
+	if zone != "" && val.Zone != "" && val.Zone != dns.CanonicalName(zone) {
 		return msg, ErrCacheMiss
 	}
 
@@ -348,9 +359,9 @@ func (c *Cache) GetWithTime(qmsg *dns.Msg, now time.Time) (*dns.Msg, error) {
 	return msg, nil
 }
 
-// Get returns an item from cache.
-func (c *Cache) Get(qmsg *dns.Msg) (*dns.Msg, error) {
-	return c.GetWithTime(qmsg, time.Now())
+// Get returns an item from cache, if it was recorded for zone.
+func (c *Cache) Get(qmsg *dns.Msg, zone string) (*dns.Msg, error) {
+	return c.GetWithTime(qmsg, zone, time.Now())
 }
 
 // Len returns the cache length.
