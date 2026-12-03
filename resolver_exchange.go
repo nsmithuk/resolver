@@ -70,7 +70,7 @@ func (resolver *Resolver) exchange(ctx context.Context, qmsg *dns.Msg) *Response
 	// so we skip it: no AD bit and no SERVFAIL for bogus data.
 	var auth *authenticator
 	if isSetDO(qmsg) && !qmsg.CheckingDisabled {
-		auth = newAuthenticator(ctx, qmsg.Question[0], resolver.config)
+		auth = newAuthenticator(ctx, qmsg.Question[0], resolver.config, resolver.fetchDS)
 		defer auth.close()
 	}
 
@@ -82,6 +82,14 @@ func (resolver *Resolver) exchange(ctx context.Context, qmsg *dns.Msg) *Response
 	// They are ordered most specific (i.e. longest FQDN), to shortest.
 	// The last element will always be the root (.).
 	knownZones := resolver.zones.getZoneList(qmsg.Question[0].Name)
+
+	// A DS RRset lives in the parent zone (RFC 4035 §3.1.4.1). If the QName is the apex
+	// of a zone we already know, we must not ask that (child) zone: it would answer with
+	// a NODATA from its own apex. Start from the parent instead.
+	if qmsg.Question[0].Qtype == dns.TypeDS && len(knownZones) > 1 &&
+		canonicalName(knownZones[0].name()) == canonicalName(qmsg.Question[0].Name) {
+		knownZones = knownZones[1:]
+	}
 
 	if auth != nil {
 		// Lookup the DNSSEC details for these zones.
@@ -110,6 +118,11 @@ func (resolver *Resolver) exchange(ctx context.Context, qmsg *dns.Msg) *Response
 	var z zone = knownZones[0]
 
 	for ; d.more(); d.next() {
+		// Stop as soon as the caller gives up (client went away, or the overall deadline passed).
+		if err := ctx.Err(); err != nil {
+			return newResponseError(fmt.Errorf("%w: %w", ErrUnableToResolveAnswer, err))
+		}
+
 		if counter.Add(1) > resolver.config.maxQueriesPerRequest {
 			return newResponseError(fmt.Errorf("%w. value is currently set to: %d", ErrMaxQueriesPerRequestReached, resolver.config.maxQueriesPerRequest))
 		}
@@ -383,7 +396,7 @@ func (resolver *Resolver) finaliseResponse(ctx context.Context, auth *authentica
 		rcodeCacheable := response.Msg.Rcode == dns.RcodeSuccess || response.Msg.Rcode == dns.RcodeNameError
 		if status == cache.Bogus || (rcodeCacheable && !response.HasError()) {
 			if err := resolver.config.cache.Update(qmsg.Question[0], response.Msg, status); err != nil {
-				Log.Warningf("error trying to update cache after validation: %w", err)
+				Log.Warningf("error trying to update cache after validation: %v", err)
 			}
 		}
 	}
