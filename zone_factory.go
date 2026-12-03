@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -60,22 +61,19 @@ func createZone(ctx context.Context, name, parent string, nameservers []*dns.NS,
 }
 
 func enrichPool(ctx context.Context, zoneName string, pool *nameserverPool, exchanger exchanger, config *Config) error {
+	// Take a private copy while holding the lock: pool.enrich() replaces this slice
+	// concurrently, so it must not be read after the lock is released.
 	pool.updating.RLock()
-	rawHosts := pool.hostsWithoutAddresses
+	hosts := slices.Clone(pool.hostsWithoutAddresses)
 	pool.updating.RUnlock()
 
-	if len(rawHosts) == 0 {
+	if len(hosts) == 0 {
 		return fmt.Errorf("%w [%s]: the nameserver pool is empty so we have no hostnames to enrich", ErrFailedEnrichingPool, zoneName)
 	}
 
-	limit := len(rawHosts)
-	if limit > config.desireNumberOfNameserversPerZone {
-		limit = config.desireNumberOfNameserversPerZone
+	if len(hosts) > config.desireNumberOfNameserversPerZone {
+		hosts = hosts[:config.desireNumberOfNameserversPerZone]
 	}
-
-	// Copy slice to avoid race conditions with the pool's internal slice
-	hosts := make([]string, limit)
-	copy(hosts, rawHosts[:limit])
 
 	types := []uint16{dns.TypeA}
 	if IPv6Available() {

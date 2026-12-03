@@ -73,7 +73,12 @@ func (a *authenticator) addDelegationSignerLink(z zone, qname string, udpsize ui
 		if response.IsEmpty() || response.HasError() {
 			// This leaves a gap in the chain. The authenticator detects it (the next zone's
 			// signer won't match) and re-fetches the DS through the resolver's DSFetcher.
-			Log.Debugf("prefetching DS [%s] from zone [%s] failed: %v", qname, z.name(), response.Err)
+			// response may be nil here (IsEmpty/HasError are nil-safe, field access is not).
+			var cause error = ErrEmptyResponse
+			if response.HasError() {
+				cause = response.Err
+			}
+			Log.Debugf("prefetching DS [%s] from zone [%s] failed: %v", qname, z.name(), cause)
 			return
 		}
 		a.processing.Add(1)
