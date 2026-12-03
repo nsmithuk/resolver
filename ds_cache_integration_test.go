@@ -44,6 +44,7 @@ type testZone struct {
 	dropDS       atomic.Bool // fault injection: don't answer DS queries
 	dropDSNoCD   atomic.Bool // fault injection: only drop DS queries without CD (i.e. the DS prefetch)
 	coreDNSStyle bool        // add apex NS to authority and glue to additional on answers
+	unsigned     bool        // serve the zone without DNSSEC (an insecure delegation)
 }
 
 func newTestZone(t *testing.T, name, ip string) *testZone {
@@ -94,7 +95,9 @@ func (z *testZone) delegate(child *testZone) { z.delegateTTL(child, 3600) }
 func (z *testZone) delegateTTL(child *testZone, ttl uint32) {
 	z.cuts[child.name] = true
 	z.add(&dns.NS{Hdr: dns.RR_Header{Name: child.name, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: ttl}, Ns: child.nsName()})
-	z.add(child.key.ToDS(dns.SHA256))
+	if !child.unsigned {
+		z.add(child.key.ToDS(dns.SHA256))
+	}
 	z.add(&dns.A{Hdr: dns.RR_Header{Name: child.nsName(), Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl}, A: net.ParseIP(child.ip)})
 }
 
@@ -148,6 +151,9 @@ func canonicalLess(a, b string) bool {
 func (z *testZone) sign(rrset []dns.RR) []dns.RR {
 	if len(rrset) == 0 {
 		return nil
+	}
+	if z.unsigned {
+		return rrset
 	}
 	h := rrset[0].Header()
 	sig := &dns.RRSIG{
@@ -217,7 +223,11 @@ func (z *testZone) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 			m.Authoritative = false
 			m.Ns = append(m.Ns, z.rrs[cut][dns.TypeNS]...)
 			if do {
-				m.Ns = append(m.Ns, z.sign(z.rrs[cut][dns.TypeDS])...)
+				if ds := z.rrs[cut][dns.TypeDS]; len(ds) > 0 {
+					m.Ns = append(m.Ns, z.sign(ds)...)
+				} else {
+					m.Ns = append(m.Ns, z.sign([]dns.RR{z.nsecFor(cut)})...) // proof of an insecure delegation
+				}
 			}
 			for _, ns := range z.rrs[cut][dns.TypeNS] {
 				m.Extra = append(m.Extra, z.rrs[dns.CanonicalName(ns.(*dns.NS).Ns)][dns.TypeA]...)
@@ -257,7 +267,7 @@ func freeUDPPort(t *testing.T) int {
 		port := pc.LocalAddr().(*net.UDPAddr).Port
 		pc.Close()
 		ok := true
-		for _, ip := range []string{"127.0.0.2", "127.0.0.3", "127.0.0.4"} {
+		for _, ip := range []string{"127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"} {
 			c, err := net.ListenPacket("udp", fmt.Sprintf("%s:%d", ip, port))
 			if err != nil {
 				ok = false
@@ -288,14 +298,19 @@ func startTestHierarchyTTL(t *testing.T, hydraNSTTL, falconNSTTL uint32, opts ..
 	au := newTestZone(t, "au.", "127.0.0.2")
 	hydra := newTestZone(t, "hydra-dns.au.", "127.0.0.3")
 	falcon := newTestZone(t, "falcon512-sydney.hydra-dns.au.", "127.0.0.4")
+	na := newTestZone(t, "na-sydney.hydra-dns.au.", "127.0.0.5") // unsigned, like the testbed's NA zone
+	na.unsigned = true
+	delete(na.rrs[na.name], dns.TypeDNSKEY)
 
 	root.delegate(au)
 	au.delegateTTL(hydra, hydraNSTTL)
 	hydra.delegateTTL(falcon, falconNSTTL)
+	hydra.delegateTTL(na, falconNSTTL)
+	na.add(&dns.A{Hdr: dns.RR_Header{Name: "test." + na.name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP("192.0.2.2")})
 	for _, l := range []string{"test", "test2", "test3"} {
 		falcon.add(&dns.A{Hdr: dns.RR_Header{Name: l + "." + falcon.name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP("192.0.2.1")})
 	}
-	zones := map[string]*testZone{".": root, "au.": au, "hydra-dns.au.": hydra, falcon.name: falcon}
+	zones := map[string]*testZone{".": root, "au.": au, "hydra-dns.au.": hydra, falcon.name: falcon, na.name: na}
 	for _, z := range zones {
 		z.finalise()
 	}
@@ -523,4 +538,22 @@ func TestIntegration_ChildZoneExpiresBeforeCachedAnswer(t *testing.T) {
 	resp = r.Exchange(ctx, dsTestQuery("test.falcon512-sydney.hydra-dns.au.", dns.TypeA))
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Secure, resp.Auth)
+}
+
+// Same as above, for an unsigned (insecure) child zone: its cached answer carries no
+// signatures, so "signed by another zone" can't catch it.
+func TestIntegration_UnsignedChildZoneExpiresBeforeCachedAnswer(t *testing.T) {
+	r, _ := startTestHierarchyTTL(t, 3600, 1)
+	ctx := context.Background()
+
+	resp := r.Exchange(ctx, dsTestQuery("test.na-sydney.hydra-dns.au.", dns.TypeA))
+	require.NoError(t, resp.Err)
+	require.Equal(t, dnssec.Insecure, resp.Auth)
+
+	time.Sleep(2100 * time.Millisecond) // the NA zone expires, its answer stays cached
+
+	resp = r.Exchange(ctx, dsTestQuery("test.na-sydney.hydra-dns.au.", dns.TypeA))
+	require.NoError(t, resp.Err)
+	require.Equal(t, dnssec.Insecure, resp.Auth)
+	require.Equal(t, dns.RcodeSuccess, resp.Msg.Rcode)
 }
