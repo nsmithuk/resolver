@@ -1,6 +1,7 @@
 package dnssec
 
 import (
+	"context"
 	"encoding/xml"
 	"fmt"
 	"os"
@@ -35,7 +36,16 @@ type Config struct {
 	MaxAllowedTTL             uint32
 	RequireAllSignaturesValid bool
 	Logger                    log.Logger
+
+	// DSFetcher, if set, is used to fetch a DS RRset that is missing from the chain of
+	// trust (see MissingDSRecordError). It must return the response of the zone that
+	// holds the DS RRset, i.e. the parent side of the zone cut, together with that zone.
+	// The response is validated as part of the chain, so the fetcher need not validate it.
+	DSFetcher DSFetcher
 }
+
+// DSFetcher looks up the DS RRset for name at the parent side of the zone cut.
+type DSFetcher func(ctx context.Context, name string) (Zone, *dns.Msg, error)
 
 // DefaultConfig returns a Config populated from the package-level defaults.
 func DefaultConfig() Config {
@@ -63,6 +73,11 @@ func WithMaxAllowedTTL(ttl uint32) Option {
 // WithRequireAllSignaturesValid sets the signature validation policy.
 func WithRequireAllSignaturesValid(requireAll bool) Option {
 	return func(c *Config) { c.RequireAllSignaturesValid = requireAll }
+}
+
+// WithDSFetcher sets the function used to fetch DS records missing from the chain.
+func WithDSFetcher(f DSFetcher) Option {
+	return func(c *Config) { c.DSFetcher = f }
 }
 
 // WithLogger sets the logger for this instance.

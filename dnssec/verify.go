@@ -13,6 +13,14 @@ func (v verifier) verify(ctx context.Context, zone Zone, msg *dns.Msg, dsRecords
 		msg:  msg,
 	}
 
+	// DS records are authoritative in the parent zone. A DS response (positive or a denial)
+	// from the zone whose apex is the QName comes from the wrong side of the zone cut, and
+	// must never be accepted: an apex NSEC/NSEC3 cannot prove the absence of a DS record.
+	if len(msg.Question) > 0 && msg.Question[0].Qtype == dns.TypeDS &&
+		!namesEqual(msg.Question[0].Name, ".") && namesEqual(zone.Name(), msg.Question[0].Name) {
+		return Bogus, r, ErrDSFromChildZone
+	}
+
 	if len(dsRecordsFromParent) == 0 {
 		return Insecure, r, nil // TODO: I'm not really sure this is an error. It's often expected once the chain breaks.
 		//return Insecure, r, ErrNoParentDSRecords

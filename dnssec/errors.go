@@ -7,7 +7,7 @@ import (
 
 var (
 	ErrNoParentDSRecords              = errors.New("no DS records passed")
-	ErrUnableToFetchDSRecord          = errors.New("unable to fetch missing DS record")
+	ErrUnableToFetchDSRecord          = errors.New("unable to fetch DS record")
 	ErrKeysNotFound                   = errors.New("no dnskey records found for zone")
 	ErrKeySigningKeysNotFound         = errors.New("no dnskey records found that match the parent ds records")
 	ErrAuthSignerNameMismatch         = errors.New("auth signer name does match the zone's origin")
@@ -34,6 +34,7 @@ var (
 	ErrBogusWildcardDoeNotFound       = errors.New("missing doe for qname when answer synthesised from a wildcard")
 	ErrNotAllInputsProcessed          = errors.New("not all inputs have been processed")
 	ErrDuplicateInputForZone          = errors.New("duplicate input for zone")
+	ErrDSFromChildZone                = errors.New("ds response was served by the child zone instead of the parent")
 )
 
 type MissingDSRecordError struct {

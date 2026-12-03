@@ -95,6 +95,38 @@ func (a *Authenticator) AddResponse(zone Zone, msg *dns.Msg) error {
 
 }
 
+// fetchMissingDS fetches the DS RRset for name from the parent side of its zone cut and adds
+// it to the chain. If that response is itself signed by a zone we lack DS records for
+// (several zones hosted on one server, e.g. uk. -> co.uk.), processResponse recurses
+// into here again, walking down until the chain connects.
+func (a *Authenticator) fetchMissingDS(name string) error {
+	if a.cfg.DSFetcher == nil {
+		return &MissingDSRecordError{name}
+	}
+
+	// Each fetch adds a zone strictly between the last DS owner and the signer, so we can
+	// never need more lookups than there are labels in the QName.
+	a.dsLookups++
+	if a.dsLookups > len(a.inputBuffer) {
+		return fmt.Errorf("%w: fetching DS for [%s]", ErrDSLookupLoop, name)
+	}
+
+	Log.Debugf("Fetching missing DS record for [%s]", name)
+	zone, msg, err := a.cfg.DSFetcher(a.ctx, name)
+	if err != nil {
+		return fmt.Errorf("%w [%s]: %w", ErrUnableToFetchDSRecord, name, err)
+	}
+	if zone == nil || msg == nil || len(msg.Question) == 0 {
+		return fmt.Errorf("%w [%s]: empty response", ErrUnableToFetchDSRecord, name)
+	}
+	// Parent-centric: the DS must come from a zone strictly above name.
+	if !dns.IsSubDomain(zone.Name(), name) || namesEqual(zone.Name(), name) {
+		return fmt.Errorf("%w [%s]: answered by zone [%s]", ErrDSFromChildZone, name, zone.Name())
+	}
+
+	return a.processResponse(zone, msg)
+}
+
 func (a *Authenticator) processResponse(zone Zone, msg *dns.Msg) error {
 
 	var last *result
@@ -139,10 +171,16 @@ func (a *Authenticator) processResponse(zone Zone, msg *dns.Msg) error {
 			*/
 
 			// We expect the SignerName of the latest RRSIG to be the Owner Name of the last DS record.
-			// If it's not, we're missing a DS record.
-			// We return a MissingDSRecordError error, which includes the next expect record name.
-			// The caller should endeavour to find and pass in the missing records. Then re-try this record.
-			return &MissingDSRecordError{signerName}
+			// If it's not, we're missing one or more DS records between the two: fetch them,
+			// add them to the chain, and re-try this response.
+			if !dns.IsSubDomain(lastDSOwner, signerName) {
+				// The signer is above the zone we have DS records for. Fetching won't help.
+				return &MissingDSRecordError{signerName}
+			}
+			if err := a.fetchMissingDS(signerName); err != nil {
+				return err
+			}
+			return a.processResponse(zone, msg)
 		}
 	}
 

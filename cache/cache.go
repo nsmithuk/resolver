@@ -98,11 +98,14 @@ func sectionRRs(msg *dns.Msg) []dns.RR {
 // splitRRsets groups the RRs of msg by RRset key (name + type). Signatures are
 // grouped by the key of the RRset they cover and deep-copied. RRsets whose
 // signature is expired at now are reported in badSigs and must not be cached.
+//
+// The additional section is skipped: it is never validated (glue is unsigned) and
+// RFC 2181 §5.4.1 ranks it below everything else, so it must not be used to answer queries.
 func splitRRsets(msg *dns.Msg, now time.Time) (rrsets map[uint64][]dns.RR, sigs map[uint64][]dns.RR, badSigs map[uint64]bool) {
 	rrsets = make(map[uint64][]dns.RR)
 	sigs = make(map[uint64][]dns.RR)
 	badSigs = make(map[uint64]bool)
-	for _, rr := range sectionRRs(msg) {
+	for _, rr := range append(append([]dns.RR{}, msg.Answer...), msg.Ns...) {
 		h := rr.Header()
 		if h.Rrtype == dns.TypeRRSIG {
 			sig := rr.(*dns.RRSIG)
