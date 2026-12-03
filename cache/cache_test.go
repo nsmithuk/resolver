@@ -615,3 +615,26 @@ func TestCacheRcodeRecorded(t *testing.T) {
 	assert.Equal(t, dns.RcodeNameError, val.Rcode)
 	assert.Equal(t, Indeterminate, val.Status)
 }
+
+// An entry recorded for one zone is only returned to that zone (or to a lookup that
+// names no zone): a child zone's answer must never be served as its parent's.
+func TestCacheForZone(t *testing.T) {
+	c := NewCache()
+	in := test.Case{
+		Qname: "test.child.example.", Qtype: dns.TypeA,
+		Answer: []dns.RR{test.A("test.child.example. 300 IN A 192.0.2.1")},
+	}
+	m := cacheMsg(in.Msg(), in)
+	q := queryMsg("test.child.example.", dns.TypeA, true)
+
+	require.NoError(t, c.UpdateForZone("child.example.", m.Question[0], m, Insecure))
+
+	_, err := c.GetForZone(q, "child.example.")
+	assert.NoError(t, err)
+	_, err = c.GetForZone(q, "CHILD.example.") // zone names are case-insensitive
+	assert.NoError(t, err)
+	_, err = c.GetForZone(q, "example.")
+	assert.ErrorIs(t, err, ErrCacheMiss)
+	_, err = c.Get(q)
+	assert.NoError(t, err)
+}
