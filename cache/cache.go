@@ -147,6 +147,17 @@ func msgKeys(question dns.Question, msg *dns.Msg) []uint64 {
 	return out
 }
 
+// expandedFromWildcard reports whether an RRset owned by name was synthesised from a
+// wildcard: its RRSIG covers fewer labels than the owner name (RFC 4035 §5.3.4).
+func expandedFromWildcard(name string, sigs []dns.RR) bool {
+	for _, rr := range sigs {
+		if sig, ok := rr.(*dns.RRSIG); ok && int(sig.Labels) < dns.CountLabel(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // minTTL returns the smallest TTL found in the given record sets, or 0 if all
 // sets are empty.
 func minTTL(sets ...[]dns.RR) uint32 {
@@ -225,6 +236,12 @@ func (c *Cache) UpdateWithTime(zone string, question dns.Question, msg *dns.Msg,
 			continue
 		}
 		h := records[0].Header()
+		if expandedFromWildcard(h.Name, sigs[k]) {
+			// A wildcard answer is only valid together with the proof (NSEC/NSEC3) that the
+			// exact name does not exist. Entries hold a single RRset, without that proof,
+			// so a cached copy would fail validation: don't cache it.
+			continue
+		}
 		c.addEntry(k, zone, h.Name, h.Rrtype, records, sigs[k], msg.Rcode, false, minTTL(records, sigs[k]), status, now)
 	}
 
