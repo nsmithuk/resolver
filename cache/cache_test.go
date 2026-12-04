@@ -638,3 +638,32 @@ func TestCacheZoneIsolation(t *testing.T) {
 	_, err = c.Get(q, "")
 	assert.NoError(t, err)
 }
+
+// RRsets synthesised from a wildcard are not cached: the entry could not carry the
+// NSEC/NSEC3 proof that has to accompany them. Normal RRsets still are.
+func TestCacheSkipsWildcardExpansion(t *testing.T) {
+	now := testNow()
+	sig := func(name string, labels uint8) *dns.RRSIG {
+		return &dns.RRSIG{
+			Hdr:         dns.RR_Header{Name: name, Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: 300},
+			TypeCovered: dns.TypeA, Labels: labels, OrigTtl: 300, SignerName: "example.",
+			Inception: uint32(now.Add(-time.Hour).Unix()), Expiration: uint32(now.Add(time.Hour).Unix()),
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		labels uint8
+		cached bool
+	}{
+		{"www.example.", 2, true},     // signed for its own name
+		{"random.example.", 1, false}, // synthesised from *.example.
+		{"a.b.example.", 1, false},    // synthesised from *.example., two labels deep
+	} {
+		c := NewCache()
+		in := test.Case{Qname: tc.name, Qtype: dns.TypeA, Answer: []dns.RR{test.A(tc.name + " 300 IN A 192.0.2.1"), sig(tc.name, tc.labels)}}
+		m := cacheMsg(in.Msg(), in)
+		require.NoError(t, c.UpdateWithTime("example.", m.Question[0], m, Secure, now))
+		_, err := c.GetWithTime(queryMsg(tc.name, dns.TypeA, true), "example.", now)
+		assert.Equal(t, tc.cached, err == nil, tc.name)
+	}
+}

@@ -161,7 +161,7 @@ func (z *testZone) sign(rrset []dns.RR) []dns.RR {
 		Hdr:         dns.RR_Header{Name: h.Name, Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: h.Ttl},
 		TypeCovered: h.Rrtype,
 		Algorithm:   z.key.Algorithm,
-		Labels:      uint8(dns.CountLabel(h.Name)),
+		Labels:      uint8(dns.CountLabel(strings.TrimPrefix(h.Name, "*."))), // the wildcard label is not counted
 		OrigTtl:     h.Ttl,
 		Expiration:  uint32(time.Now().Add(24 * time.Hour).Unix()),
 		Inception:   uint32(time.Now().Add(-time.Hour).Unix()),
@@ -252,6 +252,24 @@ func (z *testZone) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
+	// Wildcard: synthesise the answer from *.<zone>, with an NSEC proving that qname
+	// itself does not exist (RFC 4035 §3.1.3.3).
+	if rrset, ok := z.rrs["*."+z.name][q.Qtype]; ok && dns.IsSubDomain(z.name, qname) {
+		signed := rrset
+		if do {
+			signed = z.sign(rrset)
+		}
+		for _, rr := range signed {
+			rr = dns.Copy(rr)
+			rr.Header().Name = qname
+			m.Answer = append(m.Answer, rr)
+		}
+		if do {
+			add(&m.Ns, []dns.RR{z.nsecFor(qname)})
+		}
+		return
+	}
+
 	m.Rcode = dns.RcodeNameError
 	add(&m.Ns, z.rrs[z.name][dns.TypeSOA])
 	add(&m.Ns, []dns.RR{z.nsecFor(qname)})
@@ -308,7 +326,7 @@ func startTestHierarchyTTL(t *testing.T, parentNSTTL, childNSTTL uint32, opts ..
 	parent.delegateTTL(child, childNSTTL)
 	parent.delegateTTL(insecure, childNSTTL)
 	insecure.add(&dns.A{Hdr: dns.RR_Header{Name: "www." + insecure.name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP("192.0.2.2")})
-	for _, l := range []string{"www", "www2", "www3"} {
+	for _, l := range []string{"www", "www2", "www3", "*"} {
 		child.add(&dns.A{Hdr: dns.RR_Header{Name: l + "." + child.name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP("192.0.2.1")})
 	}
 	zones := map[string]*testZone{".": root, "test.": tld, "parent.test.": parent, child.name: child, insecure.name: insecure}
@@ -557,4 +575,19 @@ func TestIntegration_UnsignedChildZoneExpiresBeforeCachedAnswer(t *testing.T) {
 	require.NoError(t, resp.Err)
 	require.Equal(t, dnssec.Insecure, resp.Auth)
 	require.Equal(t, dns.RcodeSuccess, resp.Msg.Rcode)
+}
+
+// A wildcard answer is only valid together with the NSEC proof that the exact name
+// does not exist. Asking the same wildcard name twice must also validate the second
+// time, when the answer comes from the cache.
+func TestIntegration_WildcardAnswerFromCache(t *testing.T) {
+	r, _ := startTestHierarchy(t)
+	ctx := context.Background()
+
+	for i := 1; i <= 2; i++ {
+		resp := r.Exchange(ctx, dsTestQuery("doesanysubdomainwork.child.parent.test.", dns.TypeA))
+		require.NoError(t, resp.Err, "query %d", i)
+		require.Equal(t, dnssec.Secure, resp.Auth, "query %d", i)
+		require.True(t, recordsOfTypeExist(resp.Msg.Answer, dns.TypeA), "query %d", i)
+	}
 }
