@@ -9,6 +9,7 @@ import (
 	"github.com/miekg/dns"
 	"github.com/mr-torgue/resolver-lib/cache"
 	"github.com/mr-torgue/resolver-lib/log"
+	"github.com/quic-go/quic-go"
 )
 
 const (
@@ -89,8 +90,9 @@ type Config struct {
 	dotPort    string
 	// TLS settings
 	tlsCache           tls.ClientSessionCache
-	pqcMode            bool // if enabled we only use PQC-safe primitives
-	insecureSkipVerify bool // indicates if we check tls or not
+	quicTokenStore     quic.TokenStore // QUIC address validation tokens, for DoQ
+	pqcMode            bool            // if enabled we only use PQC-safe primitives
+	insecureSkipVerify bool            // indicates if we check tls or not
 	// cache
 	cache CacheInterface
 	// per-instance behaviour knobs (defaults copied from the package-level vars)
@@ -257,13 +259,19 @@ func WithTLSVerification(verify bool) Option {
 	}
 }
 
-// WithTLSCache indicates the cache size.
+// quicTokensPerServer is the number of QUIC address validation tokens kept per server.
+const quicTokensPerServer = 4
+
+// WithTLSCache indicates the cache size: the number of servers for which TLS sessions
+// (DoT and DoQ) and QUIC address validation tokens (DoQ) are kept. 0 disables both.
 func WithTLSCache(capacity int) Option {
 	return func(c *Config) {
-		if capacity == 0 {
+		if capacity <= 0 {
 			c.tlsCache = nil
+			c.quicTokenStore = nil
 		} else {
 			c.tlsCache = tls.NewLRUClientSessionCache(capacity)
+			c.quicTokenStore = quic.NewLRUTokenStore(capacity, quicTokensPerServer)
 		}
 	}
 }

@@ -608,6 +608,8 @@ func Test_nameserver_defaultDnsClientFactory(t *testing.T) {
 				assert.Equal(t, uint16(tls.VersionTLS13), n.quicClient.TLSConfig.MinVersion)
 				assert.Equal(t, tt.insecureSkipVerify, n.quicClient.TLSConfig.InsecureSkipVerify)
 				assert.NotNil(t, n.quicClient.TLSConfig.ClientSessionCache)
+				assert.NotNil(t, n.quicClient.TokenStore)
+				assert.Same(t, config.quicTokenStore, n.quicClient.TokenStore)
 				client := got.(*clients.DOQClient)
 				assert.Equal(t, strconv.Itoa(tt.doqPort), client.Port)
 

@@ -42,10 +42,11 @@ type testZone struct {
 	nsecs  []*dns.NSEC
 	server *dns.Server
 
-	dropDS       atomic.Bool // fault injection: don't answer DS queries
-	dropDSNoCD   atomic.Bool // fault injection: only drop DS queries without CD (i.e. the DS prefetch)
-	coreDNSStyle bool        // add apex NS to authority and glue to additional on answers
-	unsigned     bool        // serve the zone without DNSSEC (an insecure delegation)
+	dsQueries    atomic.Int32 // number of DS queries received
+	dropDS       atomic.Bool  // fault injection: don't answer DS queries
+	dropDSNoCD   atomic.Bool  // fault injection: only drop DS queries without CD (i.e. the DS prefetch)
+	coreDNSStyle bool         // add apex NS to authority and glue to additional on answers
+	unsigned     bool         // serve the zone without DNSSEC (an insecure delegation)
 }
 
 func newTestZone(t *testing.T, name, ip string) *testZone {
@@ -200,6 +201,9 @@ func (z *testZone) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	m.Authoritative = true
 	q := r.Question[0]
 	qname := dns.CanonicalName(q.Name)
+	if q.Qtype == dns.TypeDS {
+		z.dsQueries.Add(1)
+	}
 	if q.Qtype == dns.TypeDS && (z.dropDS.Load() || (z.dropDSNoCD.Load() && !r.CheckingDisabled)) {
 		return // simulate packet loss / timeout
 	}
@@ -590,4 +594,85 @@ func TestIntegration_WildcardAnswerFromCache(t *testing.T) {
 		require.Equal(t, dnssec.Secure, resp.Auth, "query %d", i)
 		require.True(t, recordsOfTypeExist(resp.Msg.Answer, dns.TypeA), "query %d", i)
 	}
+}
+
+// DS records fetched while validating a chain (the DS prefetch on the warm path) are
+// cached as Secure, under the parent zone that served them: a second query for a name
+// in the same zone does not ask the parent for the DS again.
+func TestIntegration_ValidatedDSIsCached(t *testing.T) {
+	r, zones := startTestHierarchy(t)
+	ctx := context.Background()
+	parent := zones["parent.test."]
+	child := zones["child.parent.test."]
+
+	resp := r.Exchange(ctx, dsTestQuery("www.child.parent.test.", dns.TypeA))
+	require.NoError(t, resp.Err)
+	require.Equal(t, dnssec.Secure, resp.Auth)
+
+	// Warm path: the child's DS is prefetched from parent.test. and validated.
+	resp = r.Exchange(ctx, dsTestQuery("www2.child.parent.test.", dns.TypeA))
+	require.NoError(t, resp.Err)
+	require.Equal(t, dnssec.Secure, resp.Auth)
+
+	cached, err := r.config.cache.Get(dsTestQuery(child.name, dns.TypeDS), parent.name)
+	require.NoError(t, err, "the validated DS RRset should be in the cache")
+	require.True(t, cached.AuthenticatedData, "the DS RRset should be cached as Secure")
+	require.True(t, recordsOfTypeExist(cached.Answer, dns.TypeDS))
+	require.True(t, recordsOfTypeExist(cached.Answer, dns.TypeRRSIG))
+
+	// It is only served for the zone that answered it.
+	_, err = r.config.cache.Get(dsTestQuery(child.name, dns.TypeDS), child.name)
+	require.Error(t, err)
+
+	parent.dsQueries.Store(0)
+	resp = r.Exchange(ctx, dsTestQuery("www3.child.parent.test.", dns.TypeA))
+	require.NoError(t, resp.Err)
+	require.Equal(t, dnssec.Secure, resp.Auth)
+	require.Zero(t, parent.dsQueries.Load(), "the DS should have come from the cache")
+}
+
+// The proof that an insecure delegation has no DS is cached as Secure as well, and
+// still yields Insecure for names below it.
+func TestIntegration_ValidatedDSDenialIsCached(t *testing.T) {
+	r, zones := startTestHierarchy(t)
+	ctx := context.Background()
+	parent := zones["parent.test."]
+	insecure := zones["insecure.parent.test."]
+
+	for i := 1; i <= 2; i++ {
+		resp := r.Exchange(ctx, dsTestQuery(fmt.Sprintf("www%d.insecure.parent.test.", i), dns.TypeA))
+		require.NoError(t, resp.Err)
+		require.Equal(t, dnssec.Insecure, resp.Auth)
+	}
+
+	cached, err := r.config.cache.Get(dsTestQuery(insecure.name, dns.TypeDS), parent.name)
+	require.NoError(t, err, "the validated DS denial should be in the cache")
+	require.True(t, cached.AuthenticatedData)
+	require.False(t, recordsOfTypeExist(cached.Answer, dns.TypeDS))
+	require.True(t, recordsOfTypeExist(cached.Ns, dns.TypeNSEC))
+
+	parent.dsQueries.Store(0)
+	resp := r.Exchange(ctx, dsTestQuery("www3.insecure.parent.test.", dns.TypeA))
+	require.NoError(t, resp.Err)
+	require.Equal(t, dnssec.Insecure, resp.Auth)
+	require.Zero(t, parent.dsQueries.Load(), "the DS denial should have come from the cache")
+}
+
+// A query without DNSSEC validation (no DO bit) must not put anything in the cache as
+// Secure: DS responses are only cached once they have been validated.
+func TestIntegration_UnvalidatedDSNotCachedAsSecure(t *testing.T) {
+	r, zones := startTestHierarchy(t)
+	ctx := context.Background()
+	parent := zones["parent.test."]
+	child := zones["child.parent.test."]
+
+	for i := 1; i <= 2; i++ {
+		q := new(dns.Msg)
+		q.SetQuestion(fmt.Sprintf("www%d.child.parent.test.", i), dns.TypeA)
+		resp := r.Exchange(ctx, q)
+		require.NoError(t, resp.Err)
+	}
+
+	_, err := r.config.cache.Get(dsTestQuery(child.name, dns.TypeDS), parent.name)
+	require.Error(t, err)
 }

@@ -162,3 +162,25 @@ func resultTTL(rtype uint16, ss signatures) (uint32, bool) {
 
 	return ttl, true
 }
+
+// ValidatedResponse is a response from the chain that validated as Secure, together
+// with the name of the zone that answered it.
+type ValidatedResponse struct {
+	Zone string
+	Msg  *dns.Msg
+}
+
+// SecureResponses returns, root first, the responses of the chain that validated as
+// Secure. It stops at the first response that did not (or whose denial of existence
+// relies on NSEC3 opt-out): nothing after it has a secure link to the trust anchors.
+// Call it after Result().
+func (a *Authenticator) SecureResponses() []ValidatedResponse {
+	out := make([]ValidatedResponse, 0, len(a.results))
+	for _, r := range a.results {
+		if r.state != Secure || r.denialOfExistence == Nsec3OptOut {
+			break
+		}
+		out = append(out, ValidatedResponse{Zone: r.zone.Name(), Msg: r.msg})
+	}
+	return out
+}

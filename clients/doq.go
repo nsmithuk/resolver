@@ -19,6 +19,10 @@ type DOQClient struct {
 	Port      string
 	TLSConfig *tls.Config
 	Timeout   time.Duration
+	// TokenStore keeps the address validation tokens servers hand out (NEW_TOKEN, RFC 9000
+	// §8.1.3), so a later connection to the same server can skip the Retry round trip.
+	// Share one store (see quic.NewLRUTokenStore) between clients. nil disables it.
+	TokenStore quic.TokenStore
 }
 
 // ErrNoDoQ is returned when no QUIC session could be established.
@@ -32,7 +36,11 @@ func (c *DOQClient) ExchangeContext(ctx context.Context, msg *dns.Msg, addr stri
 	readCtx, cancelConnect := context.WithTimeout(ctx, c.Timeout)
 	defer cancelConnect()
 	//session, err := quic.DialAddr(readCtx, addr, c.TLSConfig, nil)
-	session, err := quic.DialAddrEarly(readCtx, addr, c.TLSConfig, nil)
+	var quicConf *quic.Config
+	if c.TokenStore != nil {
+		quicConf = &quic.Config{TokenStore: c.TokenStore}
+	}
+	session, err := quic.DialAddrEarly(readCtx, addr, c.TLSConfig, quicConf)
 
 	// NOTE: is there a simpler way to detect if a server supports QUIC instead of relying on timeouts?
 	if err != nil {
