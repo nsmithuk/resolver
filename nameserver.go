@@ -41,6 +41,10 @@ type nameserver struct {
 	doq encState
 	dot encState
 
+	// The server may only be queried over DoQ, respectively DoT (WithDoQOnly / WithDoTOnly).
+	doqOnly bool
+	dotOnly bool
+
 	config *Config // make sure that this config points to the same as resolver
 }
 
@@ -226,6 +230,7 @@ func newNameserver(hostname, addr string, config *Config) *nameserver {
 		addr:     addr,
 		config:   config,
 	}
+	ns.doqOnly, ns.dotOnly = config.encryptedOnly(hostname, addr)
 	return &ns
 }
 
@@ -236,6 +241,15 @@ func (nameserver *nameserver) exchange(ctx context.Context, m *dns.Msg) *Respons
 			zoneName = z
 		}
 		return newResponseError(fmt.Errorf("%w in zone [%s]", ErrNilMessageSentToExchange, zoneName))
+	}
+
+	// A server that must be queried over one encrypted transport is never queried over
+	// anything else: no UDP/TCP, and no opportunistic fallback.
+	if nameserver.doqOnly {
+		return nameserver.exchangeSequential(ctx, m, []string{"doq"})
+	}
+	if nameserver.dotOnly {
+		return nameserver.exchangeSequential(ctx, m, []string{"dot"})
 	}
 
 	if !nameserver.config.opportunistic {

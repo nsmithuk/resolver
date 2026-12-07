@@ -2,8 +2,11 @@ package resolver
 
 import (
 	"crypto/tls"
+	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/miekg/dns"
@@ -79,7 +82,11 @@ type Config struct {
 	encrypted     []string // enabled encrypted clients (doq, dot)
 	plain         []string // enabled plain clients (udp, tcp)
 	opportunistic bool     // both encrypted and plain clients are enabled: RFC 9539
-	udpsize       uint16   // we call this udpsize but it is actually the msg size
+	// nameservers (canonical hostnames and IP addresses) that may only be queried over
+	// DoQ, respectively DoT, whatever the configured clients: see WithDoQOnly / WithDoTOnly
+	doqOnly map[string]bool
+	dotOnly map[string]bool
+	udpsize uint16 // we call this udpsize but it is actually the msg size
 	// timeout for connections, we need them individually because of fallbacks
 	udpTimeout time.Duration
 	tcpTimeout time.Duration
@@ -245,6 +252,106 @@ func WithClients(clients ...string) Option {
 			}
 		}
 		c.opportunistic = len(c.encrypted) > 0 && len(c.plain) > 0
+	}
+}
+
+// normaliseNameserver validates a nameserver given as an IP address or a hostname, and
+// returns it in the form it is matched against (see newNameserver): the IP address as
+// netip formats it, or the canonical (lower case, fully qualified) hostname.
+func normaliseNameserver(entry string) (string, error) {
+	if addr, err := netip.ParseAddr(entry); err == nil {
+		if addr.Zone() != "" {
+			return "", fmt.Errorf("%w: [%s]: IPv6 zones are not supported", ErrInvalidNameserver, entry)
+		}
+		return addr.Unmap().String(), nil
+	}
+	name := dns.Fqdn(entry)
+	if _, ok := dns.IsDomainName(name); !ok || name == "." || strings.ContainsAny(name, ":[]/ ") {
+		return "", fmt.Errorf("%w: [%s] is neither an IP address nor a domain name", ErrInvalidNameserver, entry)
+	}
+	// Something like 192.0.2 or 192.0.2.300 is a mistyped IP address, not a hostname.
+	if strings.Trim(name, "0123456789.") == "" {
+		return "", fmt.Errorf("%w: [%s] is not a valid IP address", ErrInvalidNameserver, entry)
+	}
+	return dns.CanonicalName(name), nil
+}
+
+// ValidateEncryptedOnly checks the nameservers given for doq_only and dot_only: each
+// must be a valid IP address or domain name, and none may be in both lists. It is the
+// check WithDoQOnly and WithDoTOnly perform, for callers (such as a configuration
+// parser) that want an error instead of a panic.
+func ValidateEncryptedOnly(doqOnly, dotOnly []string) error {
+	doq := make(map[string]bool, len(doqOnly))
+	for _, entry := range doqOnly {
+		n, err := normaliseNameserver(entry)
+		if err != nil {
+			return fmt.Errorf("doq_only: %w", err)
+		}
+		doq[n] = true
+	}
+	for _, entry := range dotOnly {
+		n, err := normaliseNameserver(entry)
+		if err != nil {
+			return fmt.Errorf("dot_only: %w", err)
+		}
+		if doq[n] {
+			return fmt.Errorf("%w: [%s] is in both doq_only and dot_only", ErrInvalidNameserver, entry)
+		}
+	}
+	return nil
+}
+
+// encryptedOnly returns the set of normalised entries, panicking on an invalid entry or
+// one that is already in other.
+func encryptedOnly(option string, entries []string, other map[string]bool) map[string]bool {
+	set := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		n, err := normaliseNameserver(entry)
+		if err != nil {
+			panic(fmt.Sprintf("%s: %v", option, err))
+		}
+		if other[n] {
+			panic(fmt.Sprintf("%s: [%s] is in both doq_only and dot_only", option, entry))
+		}
+		set[n] = true
+	}
+	return set
+}
+
+// encryptedOnly reports whether the nameserver with this hostname and IP address may only
+// be queried over DoQ, respectively DoT. An entry for its IP address takes precedence over
+// one for its hostname, so the two are never both true.
+func (c *Config) encryptedOnly(hostname, addr string) (doqOnly, dotOnly bool) {
+	if len(c.doqOnly) == 0 && len(c.dotOnly) == 0 {
+		return false, false
+	}
+	if ip, err := netip.ParseAddr(addr); err == nil {
+		ip = ip.Unmap()
+		if c.doqOnly[ip.String()] || c.dotOnly[ip.String()] {
+			return c.doqOnly[ip.String()], c.dotOnly[ip.String()]
+		}
+	}
+	name := dns.CanonicalName(hostname)
+	return c.doqOnly[name], c.dotOnly[name]
+}
+
+// WithDoQOnly sets the nameservers, by IP address or hostname, that may only be queried
+// over DoQ: never over UDP or TCP (nor DoT), whatever the clients set with WithClients.
+// It panics on an invalid entry, or one also given to WithDoTOnly; use
+// ValidateEncryptedOnly to check the lists first.
+func WithDoQOnly(nameservers ...string) Option {
+	return func(c *Config) {
+		c.doqOnly = encryptedOnly("doq_only", nameservers, c.dotOnly)
+	}
+}
+
+// WithDoTOnly sets the nameservers, by IP address or hostname, that may only be queried
+// over DoT: never over UDP or TCP (nor DoQ), whatever the clients set with WithClients.
+// It panics on an invalid entry, or one also given to WithDoQOnly; use
+// ValidateEncryptedOnly to check the lists first.
+func WithDoTOnly(nameservers ...string) Option {
+	return func(c *Config) {
+		c.dotOnly = encryptedOnly("dot_only", nameservers, c.doqOnly)
 	}
 }
 
