@@ -105,8 +105,10 @@ func TestSetConfig(t *testing.T) {
 	// test TLS session cache
 	res = NewResolver(ConfigBuilder(WithTLSCache(4444)))
 	assert.NotNil(t, res.config.tlsCache)
+	assert.NotNil(t, res.config.quicTokenStore)
 	res = NewResolver(ConfigBuilder(WithTLSCache(0)))
 	assert.Nil(t, res.config.tlsCache)
+	assert.Nil(t, res.config.quicTokenStore)
 
 	res = NewResolver(&DefaultConfig) // reset config
 	assert.Equal(t, []string{"udp", "tcp"}, res.config.protocols)

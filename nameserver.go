@@ -176,7 +176,7 @@ func (n *nameserver) defaultDnsClientFactory(protocol string) dnsClient {
 					tls.CurveP256,
 				}
 			}
-			n.quicClient = &clients.DOQClient{TLSConfig: tlsconf, Port: n.config.doqPort, Timeout: n.config.doqTimeout}
+			n.quicClient = &clients.DOQClient{TLSConfig: tlsconf, Port: n.config.doqPort, Timeout: n.config.doqTimeout, TokenStore: n.config.quicTokenStore}
 		}
 		return n.quicClient
 	} else if protocol == "dot" {
