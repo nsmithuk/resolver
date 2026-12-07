@@ -324,6 +324,22 @@ func cacheValidationStatus(auth dnssec.AuthenticationResult) (cache.ValidationSt
 	}
 }
 
+// cacheValidatedDS caches the DS responses that were validated as part of auth's chain
+// of trust. They were fetched directly from the zones (DS prefetch, or a missing-DS
+// fetch with checking disabled), so they never pass through finaliseResponse with their
+// own validation status. Only responses with a secure link to the trust anchors are
+// cached, as Secure; the response to the query itself (final) is cached by the caller.
+func (resolver *Resolver) cacheValidatedDS(auth *authenticator, final *dns.Msg) {
+	for _, vr := range auth.secureResponses() {
+		if vr.Msg == nil || vr.Msg == final || len(vr.Msg.Question) == 0 || vr.Msg.Question[0].Qtype != dns.TypeDS {
+			continue
+		}
+		if err := resolver.config.cache.Update(vr.Zone, vr.Msg.Question[0], vr.Msg, cache.Secure); err != nil {
+			Log.Warningf("error trying to cache DS [%s] from zone [%s]: %v", vr.Msg.Question[0].Name, vr.Zone, err)
+		}
+	}
+}
+
 func (resolver *Resolver) finaliseResponse(ctx context.Context, auth *authenticator, qmsg *dns.Msg, response *Response) *Response {
 	if auth != nil {
 		authTime := time.Now()
@@ -399,6 +415,9 @@ func (resolver *Resolver) finaliseResponse(ctx context.Context, auth *authentica
 			if err := resolver.config.cache.Update(response.zone, qmsg.Question[0], response.Msg, status); err != nil {
 				Log.Warningf("error trying to update cache after validation: %v", err)
 			}
+		}
+		if auth != nil {
+			resolver.cacheValidatedDS(auth, response.Msg)
 		}
 	}
 

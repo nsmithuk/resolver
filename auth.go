@@ -122,6 +122,12 @@ func (a *authenticator) result() (dnssec.AuthenticationResult, dnssec.DenialOfEx
 	return a.auth.Result()
 }
 
+// secureResponses returns the responses of the chain that validated as Secure.
+// Only call it after result().
+func (a *authenticator) secureResponses() []dnssec.ValidatedResponse {
+	return a.auth.SecureResponses()
+}
+
 func (a *authenticator) resultTTLAnswer(rtype uint16) (uint32, bool) {
 	return a.auth.ResultTTLAnswer(rtype)
 }

@@ -454,3 +454,59 @@ func TestResult_InvalidIfTypeDoesNotMatch(t *testing.T) {
 		t.Error("unexpected state")
 	}
 }
+
+func TestResult_SecureResponses(t *testing.T) {
+
+	// Only the leading run of Secure results is returned: everything after the first
+	// non-Secure result (or NSEC3 opt-out denial) has no secure link to the trust anchors.
+
+	msg := func(name string) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion(name, dns.TypeDS)
+		return m
+	}
+
+	tests := []struct {
+		name    string
+		results []*result
+		want    []string
+	}{
+		{"none", nil, []string{}},
+		{"all secure", []*result{
+			{zone: &mockZone{name: "."}, msg: msg("com."), state: Secure},
+			{zone: &mockZone{name: "com."}, msg: msg("example.com."), state: Secure, denialOfExistence: NsecMissingDS},
+		}, []string{".", "com."}},
+		{"stops at insecure", []*result{
+			{zone: &mockZone{name: "."}, msg: msg("com."), state: Secure},
+			{zone: &mockZone{name: "com."}, msg: msg("example.com."), state: Insecure},
+			{zone: &mockZone{name: "example.com."}, msg: msg("test.example.com."), state: Secure},
+		}, []string{"."}},
+		{"stops at bogus", []*result{
+			{zone: &mockZone{name: "."}, msg: msg("com."), state: Bogus},
+			{zone: &mockZone{name: "com."}, msg: msg("example.com."), state: Secure},
+		}, []string{}},
+		{"stops at opt-out", []*result{
+			{zone: &mockZone{name: "."}, msg: msg("com."), state: Secure},
+			{zone: &mockZone{name: "com."}, msg: msg("example.com."), state: Secure, denialOfExistence: Nsec3OptOut},
+		}, []string{"."}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := NewAuth(context.Background(), dns.Question{Name: "test.example.com.", Qtype: dns.TypeA})
+			a.results = tt.results
+			got := a.SecureResponses()
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %d responses, want %d", len(got), len(tt.want))
+			}
+			for i, vr := range got {
+				if vr.Zone != tt.want[i] {
+					t.Errorf("response %d: zone %s, want %s", i, vr.Zone, tt.want[i])
+				}
+				if vr.Msg != tt.results[i].msg {
+					t.Errorf("response %d: unexpected message", i)
+				}
+			}
+		})
+	}
+}
