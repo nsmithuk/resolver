@@ -14,4 +14,5 @@ var (
 	ErrEmptyResponse               = errors.New("the received response is empty")
 	ErrInternalError               = errors.New("internal error")
 	ErrMaxQueriesPerRequestReached = errors.New("max queries per request reached")
+	ErrInvalidNameserver           = errors.New("invalid nameserver")
 )
